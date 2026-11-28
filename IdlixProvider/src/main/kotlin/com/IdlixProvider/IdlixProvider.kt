@@ -5,22 +5,21 @@ import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
-import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.nicehttp.RequestBodyTypes
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 
 // FIX #9: Tag log diganti ke nama yang relevan
 private const val TAG = "IdlixProvider"
 
-// FIX #5: Batas maksimum delay agar user tidak nunggu selamanya
-private const val MAX_DELAY_MS = 30_000L
-
 class IdlixProvider : MainAPI() {
-    override var mainUrl = "https://z2.idlixku.com"
+    override var mainUrl = "https://z3.idlixku.com"
     override var name = "Idlix"
     override val hasMainPage = true
     override var lang = "id"
@@ -32,7 +31,7 @@ class IdlixProvider : MainAPI() {
         TvType.AsianDrama
     )
 
-    override val mainPage = mainPageOf(
+   override val mainPage = mainPageOf(
         "$mainUrl/api/homepage" to "Beranda",
         "$mainUrl/api/browse?page=1&limit=36&sort=latest&network=netflix" to "Netflix",
         "$mainUrl/api/browse?page=1&limit=36&sort=latest&network=prime-video" to "Prime Video",
@@ -43,6 +42,7 @@ class IdlixProvider : MainAPI() {
         "$mainUrl/api/series?page=1&limit=36&sort=createdAt" to "Series"
     )
 
+    
     private fun formatTitle(title: String, season: Int?): String {
         return if (season != null && season > 0) "$title (S$season)" else title
     }
@@ -316,126 +316,181 @@ class IdlixProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        var stage = "input"
+        var mediaCallbacks = 0
+        val started = System.nanoTime()
+        val emitted = hashSetOf<String>()
+        val emit: (ExtractorLink) -> Unit = { link ->
+            if (emitted.add(link.url)) {
+                callback(link)
+                mediaCallbacks++
+                IdlixPlayback.trace("callback.emit", "count=$mediaCallbacks type=${link.type}")
+            }
+        }
+        IdlixPlayback.trace("loadLinks.enter", "build=${IdlixPlayback.BUILD_MARKER} repair=V2_DIAGNOSTICS casting=$isCasting")
         try {
             var contentType = "movie"
             var contentId = data
             var refererUrl = "$mainUrl/"
 
             if (data.contains("|")) {
-                val parts = data.split("|")
+                val parts = data.split("|", limit = 3)
                 val rawContentType = parts.getOrNull(0) ?: "movie"
                 contentType = rawContentType.substringAfterLast("/")
                 contentId = parts.getOrNull(1) ?: data
                 refererUrl = parts.getOrNull(2) ?: "$mainUrl/"
             } else if (data.startsWith("http")) {
                 refererUrl = data
-                val isSeriesUrl = data.contains("/series/")
-                val slug = data.split("/").last()
-                val apiUrl = "$mainUrl/api/${if (isSeriesUrl) "series" else "movies"}/$slug"
-
-                val responseText = app.get(apiUrl).text
-                val detail = AppUtils.parseJson<IdlixDetailResponse>(responseText)
-
-                contentId = detail.id ?: slug
-                contentType = if (isSeriesUrl) "episode" else "movie"
+                val path = data.toHttpUrlOrNull()?.pathSegments?.filter { it.isNotBlank() }
+                    ?: return IdlixPlayback.reject(stage, "invalid_page_url")
+                if (path.size == 6 && path[0] == "series" && path[2] == "season" && path[4] == "episode") {
+                    val season = path[3].toIntOrNull()?.takeIf { it > 0 } ?: return IdlixPlayback.reject(stage, "invalid_season")
+                    val episode = path[5].toIntOrNull()?.takeIf { it > 0 } ?: return IdlixPlayback.reject(stage, "invalid_episode")
+                    stage = "episode.lookup"
+                    val seasonResponse = app.get("$mainUrl/api/series/${path[1]}/season/$season", timeout = 15, cacheTime = 0)
+                    IdlixPlayback.responseProblem(seasonResponse.code, seasonResponse.headers["Content-Type"],
+                        seasonResponse.text)?.let { IdlixPlayback.failure(stage, it) }
+                    val detail = AppUtils.parseJson<IdlixSeasonApiResponse>(seasonResponse.text).season ?: return IdlixPlayback.reject(stage, "missing_season")
+                    if (detail.seasonNumber != season) return IdlixPlayback.reject(stage, "season_mismatch")
+                    contentId = detail.episodes?.singleOrNull { it.episodeNumber == episode && it.hasVideo == true }?.id ?: return IdlixPlayback.reject(stage, "episode_unavailable")
+                    contentType = "episode"
+                } else if (path.size == 2 && path[0] == "movie") {
+                    stage = "movie.lookup"
+                    val response = app.get("$mainUrl/api/movies/${path[1]}", timeout = 15, cacheTime = 0)
+                    IdlixPlayback.responseProblem(response.code, response.headers["Content-Type"],
+                        response.text)?.let { IdlixPlayback.failure(stage, it) }
+                    contentId = AppUtils.parseJson<IdlixDetailResponse>(response.text).id ?: return IdlixPlayback.reject(stage, "missing_movie_id")
+                } else return IdlixPlayback.reject(stage, "no_exact_episode_or_movie")
             }
-
-            // Pancing CookieJar agar mengaktifkan Cloudflare Solver internal
-            app.get(mainUrl)
-
-            // Setup cookies
-            val randomDid = buildString {
-                repeat(32) { append((('a'..'f') + ('0'..'9')).random()) }
+            if (contentType !in setOf("movie", "episode") || !contentId.matches(Regex("[A-Za-z0-9_-]+"))) return IdlixPlayback.reject(stage, "invalid_type_or_id")
+            var page = refererUrl.toHttpUrlOrNull() ?: return IdlixPlayback.reject(stage, "invalid_referer")
+            var base = mainUrl.toHttpUrlOrNull() ?: return IdlixPlayback.reject(stage, "invalid_origin")
+            if (page.scheme != base.scheme || page.host != base.host || page.port != base.port) {
+                // Saved episode/movie data can already use z3 while mainUrl is z2.
+                val candidate = base.newBuilder().host(page.host).build()
+                if (IdlixPlayback.siteRedirect(base, candidate.toString()) == null ||
+                    !page.isHttps || page.port != 443) return IdlixPlayback.reject(stage, "referer_origin_mismatch")
             }
-            val customCookies = mapOf(
-                "did" to randomDid,
-                "NEXT_LOCALE" to "id"
-            )
-
-            val headers = mapOf(
+            if (page.username.isNotEmpty() || page.password.isNotEmpty()) return IdlixPlayback.reject(stage, "invalid_referer")
+            page = page.newBuilder().scheme(base.scheme).host(base.host).port(base.port).fragment(null).build()
+            refererUrl = page.toString()
+            IdlixPlayback.trace("loadLinks.selected", "type=$contentType id=$contentId")
+            var headers = mapOf(
                 "Referer" to refererUrl,
                 "Origin" to mainUrl,
                 "Accept" to "application/json, text/plain, */*",
-                "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
+                "User-Agent" to IdlixPlayback.USER_AGENT
             )
 
-            val targetPlayInfoUrl = "$mainUrl/api/watch/play-info/$contentType/$contentId"
+            var targetPlayInfoUrl = "$mainUrl/api/watch/play-info/$contentType/$contentId"
 
-            // 1. Request API reguler
-            var playInfoResText = runCatching {
-                app.get(
-                    url = targetPlayInfoUrl,
-                    headers = headers,
-                    cookies = customCookies
-                ).text
-            }.getOrNull() ?: ""
-
-            var playInfoRes = runCatching {
-                AppUtils.parseJson<PlayInfoResponse>(playInfoResText)
-            }.getOrNull()
-
-            // 2. Fallback WebViewResolver jika diblokir Cloudflare
-            if (playInfoRes?.gateToken == null) {
-                Log.d(TAG, "Terkena blokir Cloudflare. Menjalankan Fallback WebViewResolver...")
-
-                val webViewResolver = WebViewResolver(
-                    interceptUrl = Regex(".*api/watch/play-info.*"),
-                    useOkhttp = false
-                )
-
-                webViewResolver.resolveUsingWebView(
-                    url = targetPlayInfoUrl,
-                    headers = headers
-                )
-
-                playInfoResText = app.get(
-                    url = targetPlayInfoUrl,
-                    headers = headers,
-                    cookies = customCookies
-                ).text
-
-                playInfoRes = AppUtils.parseJson<PlayInfoResponse>(playInfoResText)
+            stage = "play_info"
+            var requestStarted = System.nanoTime()
+            IdlixPlayback.trace("play_info.request", "method=GET host=${base.host} attempt=1")
+            var playInfoHttp = app.get(targetPlayInfoUrl, headers = headers, allowRedirects = false, timeout = 15, cacheTime = 0)
+            val sessionCookies = mutableMapOf<String, String>()
+            IdlixPlayback.mergeCookies(sessionCookies, playInfoHttp)
+            IdlixPlayback.trace("play_info.response", "http=${playInfoHttp.code} durationMs=${(System.nanoTime() - requestStarted) / 1_000_000}")
+            // Discover a moved site using GET only. Never replay a claim or send a
+            // session cookie to a redirect target; tokens are acquired afterwards.
+            var redirects = 0
+            while (playInfoHttp.code in setOf(301, 302, 303, 307, 308)) {
+                if (++redirects > 3) IdlixPlayback.failure(stage, "redirect_limit")
+                val current = targetPlayInfoUrl.toHttpUrlOrNull()
+                    ?: return IdlixPlayback.reject(stage, "invalid_endpoint")
+                val location = playInfoHttp.headers["Location"]
+                val next = IdlixPlayback.siteRedirect(current, location)
+                    ?: IdlixPlayback.failure(stage, "unsafe_redirect")
+                // Cookie names alone do not carry Domain/Path attributes. Never
+                // forward this local session map across an origin migration.
+                if (next.host != current.host) sessionCookies.clear()
+                IdlixPlayback.trace("play_info.redirect", "http=${playInfoHttp.code} fromHost=${current.host} toHost=${next.host} hop=$redirects")
+                base = next.newBuilder().encodedPath("/").query(null).build()
+                page = page.newBuilder().scheme(base.scheme).host(base.host).port(base.port).build()
+                refererUrl = page.toString()
+                headers = headers + mapOf("Origin" to base.toString().trimEnd('/'), "Referer" to refererUrl)
+                targetPlayInfoUrl = next.toString()
+                requestStarted = System.nanoTime()
+                IdlixPlayback.trace("play_info.request", "method=GET host=${next.host} attempt=${redirects + 1}")
+                playInfoHttp = app.get(targetPlayInfoUrl, headers = headers, cookies = sessionCookies,
+                    allowRedirects = false, timeout = 15, cacheTime = 0)
+                IdlixPlayback.mergeCookies(sessionCookies, playInfoHttp)
+                IdlixPlayback.trace("play_info.response", "http=${playInfoHttp.code} durationMs=${(System.nanoTime() - requestStarted) / 1_000_000}")
             }
-
-            val gateToken = playInfoRes?.gateToken ?: return false
-
-            // 3. Bypass time-lock dengan cap maksimum delay
-            val serverNow = playInfoRes.serverNow ?: 0L
-            val unlockAt = playInfoRes.unlockAt ?: 0L
-            val countdownSec = playInfoRes.preroll?.countdownSec ?: 7L
-
-            val diffTimeMs = unlockAt - serverNow
-            val baseWaitMs = countdownSec * 1000L
-
-            // FIX #5: Tambahkan coerceAtMost agar delay tidak melebihi 30 detik
-            val finalWaitMs = (maxOf(baseWaitMs, diffTimeMs) + 1000L).coerceAtMost(MAX_DELAY_MS)
+            val responseType = playInfoHttp.headers["Content-Type"]
+            val problem = IdlixPlayback.responseProblem(playInfoHttp.code, responseType, playInfoHttp.text)
+            IdlixPlayback.trace("play_info.response", "http=${playInfoHttp.code} type=${if (problem == null) "json_object" else problem}")
+            if (problem != null) IdlixPlayback.failure(stage, problem)
+            val playInfoRes = AppUtils.parseJson<PlayInfoResponse>(playInfoHttp.text)
+            // play-info sets the device/session cookie used to bind the gate and claim.
+            // Carry the server-issued values locally, even if the app has no CookieJar.
+            if (playInfoRes.verification != null) {
+                IdlixPlayback.trace("webview.skipped", "reason=interactive_verification_required")
+                IdlixPlayback.failure(stage, "interactive_verification_required")
+            }
+            // A valid existing session can return a claim immediately (kind=pentos).
+            // The served player only enters the countdown/claim flow for kind=gate.
+            if (playInfoRes.kind == "pentos") {
+                Majorplay().resolveClaim(
+                    AppUtils.parseJson<SessionClaimResponse>(playInfoHttp.text), refererUrl,
+                    subtitleCallback, emit, sessionCookies, providerName = name
+                )
+                return mediaCallbacks > 0
+            }
+            if (playInfoRes.kind != null && playInfoRes.kind != "gate") IdlixPlayback.failure(stage, "unsupported_play_info")
+            val gateToken = playInfoRes.gateToken?.takeIf { it.isNotBlank() } ?: IdlixPlayback.failure(stage, "missing_gate")
+            val finalWaitMs = IdlixPlayback.waitMillis(playInfoRes.serverNow, playInfoRes.unlockAt,
+                playInfoRes.preroll?.countdownSec) ?: IdlixPlayback.failure(stage, "wait_outside_budget")
+            stage = "gate.wait"
+            IdlixPlayback.trace(stage, "waitMs=$finalWaitMs")
             delay(finalWaitMs)
 
             // 4. Klaim token streaming
             val jsonMediaType = RequestBodyTypes.JSON.toMediaTypeOrNull()
             val requestBodyData = mapOf("gateToken" to gateToken).toJson().toRequestBody(jsonMediaType)
 
-            val claimResText = app.post(
-                url = "$mainUrl/api/watch/session/claim",
+            stage = "claim"
+            val claimHttp = app.post(
+                url = base.resolve("/api/watch/session/claim")!!.toString(),
                 headers = headers,
-                cookies = customCookies,
-                requestBody = requestBodyData
-            ).text
-
-            val claimParsed = AppUtils.parseJson<SessionClaimResponse>(claimResText)
-            val claim = claimParsed.claim ?: return false
-
-            // 5. Bypass Majorplay
-            // FIX #4: Pakai mainUrl dari instance Majorplay, bukan hardcode
-            val majorplay = Majorplay()
-            val fakeUrl = "${majorplay.mainUrl}/play?claim=$claim"
-            majorplay.getUrl(fakeUrl, refererUrl, subtitleCallback, callback)
-
-            return true
+                cookies = sessionCookies,
+                requestBody = requestBodyData,
+                allowRedirects = false,
+                timeout = 15,
+                cacheTime = 0
+            )
+            IdlixPlayback.trace(stage, "http=${claimHttp.code}")
+            IdlixPlayback.responseProblem(claimHttp.code, claimHttp.headers["Content-Type"],
+                claimHttp.text)?.let { IdlixPlayback.failure(stage, it) }
+            val claimParsed = AppUtils.parseJson<SessionClaimResponse>(claimHttp.text)
+            if (claimParsed.verification != null) IdlixPlayback.failure(stage, "interactive_verification_required")
+            if (claimParsed.kind != null && claimParsed.kind != "pentos") IdlixPlayback.failure(stage, "unsupported_claim")
+            if (claimParsed.claim.isNullOrBlank()) return IdlixPlayback.reject(stage, "missing_claim")
+            IdlixPlayback.trace("claim.identity", "videoId=${claimParsed.videoId} durationSec=${claimParsed.durationSec}")
+            stage = "redeem_or_manifest"
+            IdlixPlayback.mergeCookies(sessionCookies, claimHttp)
+            Majorplay().resolveClaim(claimParsed, refererUrl, subtitleCallback, emit,
+                sessionCookies, providerName = name)
+            return mediaCallbacks > 0
+        } catch (e: CancellationException) {
+            IdlixPlayback.trace("loadLinks.cancelled", "stage=$stage callbacks=$mediaCallbacks")
+            throw e
+        } catch (e: ErrorLoadingException) {
+            throw e
+        } catch (e: java.net.SocketTimeoutException) {
+            IdlixPlayback.failure(stage, "network_timeout")
         } catch (e: Exception) {
-            Log.e(TAG, "Error di loadLinks: ${e.message}")
-            return false
+            // Exceptions may contain signed URLs: log the class, never session values.
+            IdlixPlayback.trace("loadLinks.exception", "stage=$stage exception=${e.javaClass.simpleName}")
+            IdlixPlayback.failure(stage, "request_or_contract_failure")
+        } finally {
+            IdlixPlayback.trace("loadLinks.complete", "stage=$stage callbacks=$mediaCallbacks durationMs=${(System.nanoTime() - started) / 1_000_000}")
         }
+    }
+
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
+        IdlixPlayback.trace("player.route", "source=${extractorLink.source} provider=$name type=${extractorLink.type}")
+        return IdlixPlayback.interceptor(extractorLink.url)
     }
 }
 
@@ -552,7 +607,9 @@ data class PlayInfoResponse(
     @JsonProperty("gateToken") val gateToken: String? = null,
     @JsonProperty("serverNow") val serverNow: Long? = null,
     @JsonProperty("unlockAt") val unlockAt: Long? = null,
-    @JsonProperty("preroll") val preroll: PrerollData? = null
+    @JsonProperty("preroll") val preroll: PrerollData? = null,
+    @JsonProperty("kind") val kind: String? = null,
+    @JsonProperty("verification") val verification: Map<String, Any?>? = null
 )
 
 data class PrerollData(
@@ -560,7 +617,10 @@ data class PrerollData(
 )
 
 data class SessionClaimResponse(
+    @JsonProperty("kind") val kind: String? = null,
+    @JsonProperty("verification") val verification: Map<String, Any?>? = null,
     @JsonProperty("claim") val claim: String? = null,
     @JsonProperty("redeemUrl") val redeemUrl: String? = null,
-    @JsonProperty("videoId") val videoId: String? = null
+    @JsonProperty("videoId") val videoId: String? = null,
+    @JsonProperty("durationSec") val durationSec: Long? = null
 )
