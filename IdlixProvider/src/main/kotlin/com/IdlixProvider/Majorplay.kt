@@ -35,7 +35,7 @@ class Majorplay : ExtractorApi() {
         val claim = parsed.queryParameter("claim")?.takeIf { it.isNotBlank() } ?: return
         resolveClaim(SessionClaimResponse(claim = claim,
             redeemUrl = parsed.queryParameter("redeemUrl") ?: "/watch/session/redeem"),
-            referer ?: "https://z2.idlixku.com/", subtitleCallback, callback)
+            referer ?: "https://z3.idlixku.com/", subtitleCallback, callback)
     }
 
     suspend fun resolveClaim(
