@@ -1,22 +1,36 @@
 package com.IdlixProvider
 
-import com.fasterxml.jackson.annotation.JsonProperty
-import com.lagradost.api.Log
+package com.indo
+
+import android.util.Log
+import android.webkit.CookieManager
+import android.webkit.WebView
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
-import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
-import com.lagradost.cloudstream3.utils.*
-import com.lagradost.cloudstream3.utils.AppUtils.toJson
-import com.lagradost.nicehttp.RequestBodyTypes
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.RequestBody.Companion.toRequestBody
+import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.network.CloudflareKiller
+import com.lagradost.cloudstream3.network.WebViewResolver
+import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.nicehttp.JsonAsString
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
-
-// FIX #9: Tag log diganti ke nama yang relevan
-private const val TAG = "IdlixProvider"
+import okhttp3.Request
+import okhttp3.Response
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 class IdlixProvider : MainAPI() {
     override var mainUrl = "https://z3.idlixku.com"
@@ -24,289 +38,315 @@ class IdlixProvider : MainAPI() {
     override val hasMainPage = true
     override var lang = "id"
     override val hasDownloadSupport = true
-    override val supportedTypes = setOf(
-        TvType.Movie,
-        TvType.TvSeries,
-        TvType.Anime,
-        TvType.AsianDrama
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
+
+    private val cfKiller = CloudflareKiller()
+
+    // A getter, so the Referer follows mainUrl when the domain moves.
+    private val apiHeaders
+        get() = mapOf(
+            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+            "Accept" to "application/json",
+            "Referer" to "$mainUrl/"
+        )
+
+    override val mainPage = mainPageOf(
+        "$mainUrl/" to "Home"
     )
 
-   override val mainPage = mainPageOf(
-        "$mainUrl/api/homepage" to "Beranda",
-        "$mainUrl/api/browse?page=1&limit=36&sort=latest&network=netflix" to "Netflix",
-        "$mainUrl/api/browse?page=1&limit=36&sort=latest&network=prime-video" to "Prime Video",
-        "$mainUrl/api/browse?page=1&limit=36&sort=latest&network=hbo" to "HBO",
-        "$mainUrl/api/browse?page=1&limit=36&sort=latest&network=disney-plus" to "Disney+",
-        "$mainUrl/api/browse?page=1&limit=36&sort=latest&network=apple-tv-plus" to "Apple TV+",
-        "$mainUrl/api/movies?page=1&limit=36&sort=createdAt" to "Movie",
-        "$mainUrl/api/series?page=1&limit=36&sort=createdAt" to "Series"
-    )
+    private var mainUrlCheckedAt = 0L
+    private val mainUrlLock = Mutex()
 
-    
-    private fun formatTitle(title: String, season: Int?): String {
-        return if (season != null && season > 0) "$title (S$season)" else title
-    }
-
-    // FIX #8: Helper untuk posterUrl — kembalikan null jika kosong/invalid
-    private fun buildPosterUrl(path: String?, size: String = "w342"): String? {
-        return if (path.isNullOrEmpty() || path == "null") null
-        else "https://image.tmdb.org/t/p/$size$path"
-    }
-
-    override suspend fun getMainPage(
-        page: Int,
-        request: MainPageRequest
-    ): HomePageResponse {
-        val url = request.data
-
-        if (url.contains("/api/homepage")) {
-            if (page > 1) return newHomePageResponse(request.name, emptyList(), hasNext = false)
-
-            val responseText = app.get(url).text
-            val homeItems = mutableListOf<SearchResponse>()
-
-            try {
-                val parsed = AppUtils.parseJson<IdlixHomepageResponse>(responseText)
-                val allSections = mutableListOf<HomepageSection>()
-
-                parsed.above?.let { allSections.addAll(it) }
-                parsed.below?.let { allSections.addAll(it) }
-
-                for (section in allSections) {
-                    val sectionData = section.data ?: continue
-                    if (section.type == "latest_episodes") continue
-
-                    for (item in sectionData) {
-                        val content = item.getActualContent()
-                        val rawTitle = content.title ?: continue
-                        val slug = content.slug ?: continue
-
-                        val typeRaw = item.contentType ?: content.contentType ?: ""
-                        val isSeries = typeRaw.contains("series", true) || typeRaw.contains("episode", true)
-
-                        val displayTitle = formatTitle(rawTitle, item.numberOfSeasons ?: content.numberOfSeasons)
-                        val href = "$mainUrl/${if (isSeries) "series" else "movie"}/$slug"
-                        // FIX #8: pakai null bukan ""
-                        val posterUrl = buildPosterUrl(content.posterPath)
-
-                        if (isSeries) {
-                            homeItems.add(
-                                newTvSeriesSearchResponse(displayTitle, href, TvType.TvSeries) {
-                                    this.posterUrl = posterUrl
-                                    this.quality = getQualityFromString(content.quality ?: "")
-                                    // FIX #7: set score
-                                    this.score = Score.from10(content.voteAverage)
-                                }
-                            )
-                        } else {
-                            homeItems.add(
-                                newMovieSearchResponse(displayTitle, href, TvType.Movie) {
-                                    this.posterUrl = posterUrl
-                                    this.quality = getQualityFromString(content.quality ?: "")
-                                    // FIX #7: set score
-                                    this.score = Score.from10(content.voteAverage)
-                                }
-                            )
-                        }
-                    }
+    /**
+     * The site keeps moving between mirror domains (z2.idlixku.com, z3.idlixku.com, ...).
+     * The BACKUP_HOSTS stay put and answer with a 301 to the current domain, so read the Location
+     * of the first one that answers (without following it) and switch mainUrl to that host.
+     * Checked at most once per MAIN_URL_CHECK_MS; when no backup can be reached (a provider may
+     * block one of them), the last known domain stays. Stored links from an older domain keep
+     * working: load and loadLinks only use their slug.
+     */
+    private suspend fun ensureMainUrl() {
+        if (System.currentTimeMillis() - mainUrlCheckedAt < MAIN_URL_CHECK_MS) return
+        mainUrlLock.withLock {
+            if (System.currentTimeMillis() - mainUrlCheckedAt < MAIN_URL_CHECK_MS) return
+            mainUrlCheckedAt = System.currentTimeMillis()
+            for (backup in BACKUP_HOSTS) {
+                val target = currentDomainFrom(backup) ?: continue
+                val newMainUrl = "${target.scheme}://${target.host}"
+                if (newMainUrl != mainUrl) {
+                    Log.d(TAG, "main domain moved: $mainUrl -> $newMainUrl (via $backup)")
+                    mainUrl = newMainUrl
+                } else {
+                    Log.d(TAG, "main domain still $mainUrl (via $backup)")
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error parsing homepage: ${e.message}")
+                return
             }
-            return newHomePageResponse(request.name, homeItems.distinctBy { it.url }, hasNext = false)
-        } else {
-            val apiUrl = url.replace("page=1", "page=$page")
-            val responseText = app.get(apiUrl, headers = mapOf("Accept" to "application/json")).text
-            val categoryItems = mutableListOf<SearchResponse>()
-            var hasNextPage = false
-
-            try {
-                val parsed = AppUtils.parseJson<IdlixPaginatedResponse>(responseText)
-                val items = parsed.data ?: emptyList()
-
-                val currentPage = parsed.pagination?.page ?: page
-                val totalPages = parsed.pagination?.totalPages ?: 1
-                hasNextPage = currentPage < totalPages
-
-                for (item in items) {
-                    val rawTitle = item.title ?: item.originalTitle ?: continue
-                    val slug = item.slug ?: continue
-
-                    val typeRaw = item.contentType ?: ""
-                    val isSeries = typeRaw.contains("series", true) || url.contains("series")
-
-                    val displayTitle = formatTitle(rawTitle, item.numberOfSeasons)
-                    val href = "$mainUrl/${if (isSeries) "series" else "movie"}/$slug"
-                    // FIX #8: pakai null bukan ""
-                    val posterUrl = buildPosterUrl(item.posterPath)
-
-                    if (isSeries) {
-                        categoryItems.add(
-                            newTvSeriesSearchResponse(displayTitle, href, TvType.TvSeries) {
-                                this.posterUrl = posterUrl
-                                this.quality = getQualityFromString(item.quality ?: "")
-                                // FIX #7: set score
-                                this.score = Score.from10(item.voteAverage)
-                            }
-                        )
-                    } else {
-                        categoryItems.add(
-                            newMovieSearchResponse(displayTitle, href, TvType.Movie) {
-                                this.posterUrl = posterUrl
-                                this.quality = getQualityFromString(item.quality ?: "")
-                                // FIX #7: set score
-                                this.score = Score.from10(item.voteAverage)
-                            }
-                        )
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error parsing category page: ${e.message}")
-            }
-            return newHomePageResponse(request.name, categoryItems.distinctBy { it.url }, hasNext = hasNextPage)
+            Log.d(TAG, "no backup domain answered, keeping $mainUrl")
         }
+    }
+
+    /** The host a backup address redirects to, or null if it did not answer with a usable 301. */
+    private suspend fun currentDomainFrom(backup: String): HttpUrl? {
+        val location = runCatching {
+            app.get("https://$backup/", allowRedirects = false, timeout = 5L).okhttpResponse.header("Location")
+        }.onFailure { Log.d(TAG, "backup $backup failed: $it") }.getOrNull()
+        val target = location?.toHttpUrlOrNull()
+        val toBackup = target != null && BACKUP_HOSTS.any { target.host == it || target.host.endsWith(".$it") }
+        if (target == null || toBackup) {
+            Log.d(TAG, "backup $backup gave no redirect to a mirror")
+            return null
+        }
+        return target
+    }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        ensureMainUrl()
+        val sections = listOfNotNull(
+            getApiSection("Movies", page, "api/movies"),
+            getApiSection("TV Series", page, "api/series"),
+        )
+        return newHomePageResponse(sections)
+    }
+
+    private suspend fun getApiSection(name: String, page: Int, apiPath: String): HomePageList? {
+        val resp = app.get("$mainUrl/$apiPath?page=$page&limit=24", headers = apiHeaders, interceptor = cfKiller)
+        val text = resp.text
+        val data = try { JSONObject(text).optJSONArray("data") } catch (e: Exception) { return null }
+        if (data == null) return null
+        val items = (0 until data.length()).mapNotNull { i ->
+            val item = data.optJSONObject(i) ?: return@mapNotNull null
+            val slug = item.optString("slug", "")
+            val title = item.optString("title", "")
+            if (slug.isBlank() || title.isBlank()) return@mapNotNull null
+            val posterPath = item.optString("posterPath", "")
+            val poster = if (posterPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$posterPath" else null
+            val voteAvg = item.opt("voteAverage").let { v ->
+                when (v) {
+                    is Number -> v.toDouble()
+                    is String -> v.toDoubleOrNull()
+                    else -> null
+                }
+            }
+            val isSeries = apiPath.contains("series")
+            val href = if (isSeries) "/series/$slug" else "/movie/$slug"
+            if (isSeries)
+                newTvSeriesSearchResponse(title, fixUrl(href), TvType.TvSeries) {
+                    this.posterUrl = poster; this.score = Score.from10(voteAvg)
+                }
+            else
+                newMovieSearchResponse(title, fixUrl(href), TvType.Movie) {
+                    this.posterUrl = poster; this.score = Score.from10(voteAvg)
+                }
+        }
+        return if (items.isEmpty()) null else HomePageList(name, items)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val encodedQuery = java.net.URLEncoder.encode(query, "utf-8")
-        val url = "$mainUrl/api/search?q=$encodedQuery"
-
-        val responseText = app.get(url).text
-        val searchItems = mutableListOf<SearchResponse>()
-
-        try {
-            val parsed = AppUtils.parseJson<IdlixSearchResponse>(responseText)
-            val items = parsed.data ?: parsed.results ?: emptyList()
-
-            for (item in items) {
-                val rawTitle = item.title ?: item.originalTitle ?: continue
-                val slug = item.slug ?: continue
-
-                val typeRaw = item.contentType ?: ""
-                val isSeries = typeRaw.contains("series", true)
-                val displayTitle = formatTitle(rawTitle, item.numberOfSeasons)
-                val href = "$mainUrl/${if (isSeries) "series" else "movie"}/$slug"
-                // FIX #8: pakai null bukan ""
-                val posterUrl = buildPosterUrl(item.posterPath)
-
-                if (isSeries) {
-                    searchItems.add(
-                        newTvSeriesSearchResponse(displayTitle, href, TvType.TvSeries) {
-                            this.posterUrl = posterUrl
-                            this.quality = getQualityFromString(item.quality ?: "")
-                            // FIX #7: set score
-                            this.score = Score.from10(item.voteAverage)
-                        }
-                    )
-                } else {
-                    searchItems.add(
-                        newMovieSearchResponse(displayTitle, href, TvType.Movie) {
-                            this.posterUrl = posterUrl
-                            this.quality = getQualityFromString(item.quality ?: "")
-                            // FIX #7: set score
-                            this.score = Score.from10(item.voteAverage)
-                        }
-                    )
+        ensureMainUrl()
+        val q = URLEncoder.encode(query, "UTF-8")
+        val resp = app.get("$mainUrl/api/search?q=$q", headers = apiHeaders, interceptor = cfKiller)
+        val text = resp.text
+        val data = try { JSONObject(text).optJSONArray("results") } catch (e: Exception) { return emptyList() }
+        if (data == null) return emptyList()
+        return (0 until data.length()).mapNotNull { i ->
+            val item = data.optJSONObject(i) ?: return@mapNotNull null
+            val slug = item.optString("slug", "")
+            val title = item.optString("title", "")
+            if (slug.isBlank() || title.isBlank()) return@mapNotNull null
+            val posterPath = item.optString("posterPath", "")
+            val poster = if (posterPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$posterPath" else null
+            val contentType = item.optString("contentType", "movie")
+            val voteAvg = item.opt("voteAverage").let { v ->
+                when (v) {
+                    is Number -> v.toDouble()
+                    is String -> v.toDoubleOrNull()
+                    else -> null
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error parsing search results: ${e.message}")
+            val href = if (contentType == "tv_series") "/series/$slug" else "/movie/$slug"
+            if (contentType == "tv_series")
+                newTvSeriesSearchResponse(title, fixUrl(href), TvType.TvSeries) {
+                    this.posterUrl = poster; this.score = Score.from10(voteAvg)
+                }
+            else
+                newMovieSearchResponse(title, fixUrl(href), TvType.Movie) {
+                    this.posterUrl = poster; this.score = Score.from10(voteAvg)
+                }
         }
-        return searchItems
     }
 
-    // FIX #1 + #2: Return type nullable + seluruh body dibungkus try-catch
-    override suspend fun load(url: String): LoadResponse? {
-        return try {
-            val isSeries = url.contains("/series/")
-            val slug = url.split("/").last()
+    override suspend fun load(url: String): LoadResponse {
+        ensureMainUrl()
+        val isSeries = url.contains("/series/")
+        val slug = if (isSeries) {
+            url.substringAfter("/series/").substringBefore("/").substringBefore("?")
+        } else {
+            url.substringAfter("/movie/").substringBefore("/").substringBefore("?")
+        }
 
-            val apiUrl = "$mainUrl/api/${if (isSeries) "series" else "movies"}/$slug"
-            val responseText = app.get(apiUrl).text
-            val response = AppUtils.parseJson<IdlixDetailResponse>(responseText)
+        if (isSeries) {
+            try {
+                val seriesResp = app.get("$mainUrl/api/series/$slug", headers = apiHeaders, interceptor = cfKiller)
+                val seriesJson = JSONObject(seriesResp.text)
+                val title = seriesJson.optString("title", "").ifBlank { null }
+                if (title != null) {
+                    val posterPath = seriesJson.optString("posterPath", "")
+                    val poster = if (posterPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$posterPath" else null
+                    val backdropPath = seriesJson.optString("backdropPath", "")
+                    val backdrop = if (backdropPath.isNotBlank()) "https://image.tmdb.org/t/p/original$backdropPath" else null
+                    val plot = seriesJson.optString("overview", "").ifBlank { null }
+                    val year = seriesJson.optString("firstAirDate", "").take(4).toIntOrNull()
+                    val score = Score.from10(seriesJson.opt("voteAverage").let { v ->
+                        when (v) {
+                            is Number -> v.toDouble()
+                            is String -> v.toDoubleOrNull()
+                            else -> null
+                        }
+                    })
+                    val genresArray = seriesJson.optJSONArray("genres")
+                    val tags = if (genresArray != null) {
+                        (0 until genresArray.length()).mapNotNull { i ->
+                            genresArray.optJSONObject(i)?.optString("name", "")?.ifBlank { null }
+                        }
+                    } else emptyList()
 
-            val title = response.title ?: response.name ?: return null
-            // FIX #8: pakai helper buildPosterUrl, null bukan ""
-            val poster = buildPosterUrl(response.posterPath, "w500")
-            val background = buildPosterUrl(response.backdropPath, "w1280")
-            val plot = response.overview
-            val year = (response.releaseDate ?: response.firstAirDate)
-                ?.split("-")?.firstOrNull()?.toIntOrNull()
+                    val episodeUrls = mutableListOf<Episode>()
+                    val seasonsArray = seriesJson.optJSONArray("seasons")
+                    val defaultSeason = seriesJson.optJSONObject("defaultSeason")
+                    val defaultSeasonNum = defaultSeason?.optInt("seasonNumber", 1) ?: 1
 
-            val trailer = response.trailerUrl
-            val tags = response.genres?.mapNotNull { it.name }
-
-            val actors = response.cast?.mapNotNull {
-                val actorName = it.name ?: return@mapNotNull null
-                Actor(actorName, buildPosterUrl(it.profilePath, "w185"))
-            }
-
-            if (isSeries) {
-                val episodes = arrayListOf<Episode>()
-                val seasonNamesList = mutableListOf<SeasonData>()
-                val totalSeasons = response.numberOfSeasons ?: 1
-
-                for (seasonNum in 1..totalSeasons) {
-                    val seasonApiUrl = "$mainUrl/api/series/$slug/season/$seasonNum"
-                    try {
-                        val seasonResText = app.get(seasonApiUrl).text
-                        val parsedSeason = AppUtils.parseJson<IdlixSeasonApiResponse>(seasonResText)
-                        val epList = parsedSeason.season?.episodes
-
-                        if (!epList.isNullOrEmpty()) {
-                            seasonNamesList.add(SeasonData(seasonNum, "Season $seasonNum"))
-                            epList.forEach { ep ->
-                                if (ep.hasVideo == true) {
-                                    val epId = ep.id ?: return@forEach
-                                    val epPoster = buildPosterUrl(ep.stillPath, "w500")
-                                    val loadData = "episode|$epId|$url"
-
-                                    episodes.add(newEpisode(loadData) {
-                                        this.name = ep.name
-                                        this.season = seasonNum
-                                        this.episode = ep.episodeNumber
-                                        this.posterUrl = epPoster
-                                        this.description = ep.overview
-                                    })
+                    if (seasonsArray != null && seasonsArray.length() > 0) {
+                        for (i in 0 until seasonsArray.length()) {
+                            val sObj = seasonsArray.optJSONObject(i) ?: continue
+                            val sNum = sObj.optInt("seasonNumber", i + 1)
+                            val episodesArray = if (sNum == defaultSeasonNum && defaultSeason != null) {
+                                defaultSeason.optJSONArray("episodes")
+                            } else {
+                                try {
+                                    val sResp = app.get("$mainUrl/api/series/$slug/season/$sNum", headers = apiHeaders, interceptor = cfKiller)
+                                    val sJson = JSONObject(sResp.text)
+                                    sJson.optJSONObject("season")?.optJSONArray("episodes")
+                                } catch (_: Exception) { null }
+                            }
+                            if (episodesArray != null) {
+                                for (j in 0 until episodesArray.length()) {
+                                    val ep = episodesArray.optJSONObject(j) ?: continue
+                                    val epNum = ep.optInt("episodeNumber", 0)
+                                    val epId = ep.optString("id", "")
+                                    if (epNum > 0) {
+                                        val epName = ep.optString("name").ifBlank { ep.optString("title") }.ifBlank { "S${sNum}E$epNum" }
+                                        val stillPath = ep.optString("stillPath", "")
+                                        val still = if (stillPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$stillPath" else null
+                                        val epUrl = fixUrl("/series/$slug/season/$sNum/episode/$epNum") + (if (epId.isNotBlank()) "#episodeId=$epId" else "")
+                                        episodeUrls.add(newEpisode(epUrl) {
+                                            this.name = epName
+                                            this.episode = epNum
+                                            this.season = sNum
+                                            this.posterUrl = still
+                                        })
+                                    }
                                 }
                             }
                         }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error loading season $seasonNum: ${e.message}")
+                    }
+                    if (episodeUrls.isNotEmpty()) {
+                        return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodeUrls) {
+                            posterUrl = poster
+                            backgroundPosterUrl = backdrop
+                            this.plot = plot
+                            this.tags = tags
+                            this.year = year
+                            this.score = score
+                        }
                     }
                 }
+            } catch (_: Exception) {}
+        } else {
+            try {
+                val movieResp = app.get("$mainUrl/api/movies/$slug", headers = apiHeaders, interceptor = cfKiller)
+                val movieJson = JSONObject(movieResp.text)
+                val title = movieJson.optString("title", "").ifBlank { null }
+                if (title != null) {
+                    val posterPath = movieJson.optString("posterPath", "")
+                    val poster = if (posterPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$posterPath" else null
+                    val backdropPath = movieJson.optString("backdropPath", "")
+                    val backdrop = if (backdropPath.isNotBlank()) "https://image.tmdb.org/t/p/original$backdropPath" else null
+                    val plot = movieJson.optString("overview", "").ifBlank { null }
+                    val year = movieJson.optString("releaseDate", "").take(4).toIntOrNull()
+                    val score = Score.from10(movieJson.opt("voteAverage").let { v ->
+                        when (v) {
+                            is Number -> v.toDouble()
+                            is String -> v.toDoubleOrNull()
+                            else -> null
+                        }
+                    })
+                    val genresArray = movieJson.optJSONArray("genres")
+                    val tags = if (genresArray != null) {
+                        (0 until genresArray.length()).mapNotNull { i ->
+                            genresArray.optJSONObject(i)?.optString("name", "")?.ifBlank { null }
+                        }
+                    } else emptyList()
 
-                newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
-                    this.posterUrl = poster
-                    this.backgroundPosterUrl = background
-                    this.year = year
-                    this.plot = plot
-                    this.tags = tags
-                    // FIX #7: set score
-                    this.score = Score.from10(response.voteAverage)
-                    addSeasonNames(seasonNamesList)
-                    if (actors != null) addActors(actors)
-                    addTrailer(trailer)
+                    val movieId = movieJson.optString("id", "")
+                    val movieData = url + (if (movieId.isNotBlank()) "#movieId=$movieId" else "")
+                    return newMovieLoadResponse(title, url, TvType.Movie, movieData) {
+                        posterUrl = poster
+                        backgroundPosterUrl = backdrop
+                        this.plot = plot
+                        this.tags = tags
+                        this.year = year
+                        this.score = score
+                    }
                 }
-            } else {
-                val movieId = response.id ?: slug
-                val loadData = "movie|$movieId|$url"
+            } catch (_: Exception) {}
+        }
 
-                newMovieLoadResponse(title, url, TvType.Movie, loadData) {
-                    this.posterUrl = poster
-                    this.backgroundPosterUrl = background
-                    this.year = year
-                    this.plot = plot
-                    this.tags = tags
-                    // FIX #7: set score
-                    this.score = Score.from10(response.voteAverage)
-                    if (actors != null) addActors(actors)
-                    addTrailer(trailer)
+        // HTML fallback
+        val resp = app.get(onMainDomain(url), interceptor = cfKiller)
+        val raw = resp.text
+        val html = raw.replace("\\\"", "\"")
+
+        val title = Regex("\"og:title\",\"content\":\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
+            ?: Regex("<title>([^<]+)</title>").find(html)?.groupValues?.getOrNull(1)
+            ?: throw ErrorLoadingException("Title not found")
+
+        val poster = Regex("\"og:image\",\"content\":\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
+            ?.ifBlank { null }
+
+        val description = Regex("\"og:description\",\"content\":\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
+            ?.ifBlank { null }
+
+        val year = Regex("\\b(19\\d{2}|20\\d{2})\\b").find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: Regex("\"releaseDate\":\"(\\d{4})").find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: Regex("\"firstAirDate\":\"(\\d{4})").find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+        val tags = Regex("\"genres\":\\[([^\\]]+)\\]").find(html)?.let { m ->
+            Regex("\"name\":\"([^\"]+)\"").findAll(m.value).map { it.groupValues[1] }.toList()
+        } ?: emptyList()
+
+        val voteAvg = Regex("\"voteAverage\":\"?([0-9.]+)\"?").find(html)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+        val score = Score.from10(voteAvg)
+
+        return if (isSeries) {
+            val episodeUrls = mutableListOf<Episode>()
+            Regex("""/series/[^/]+/season/(\d+)/episode/(\d+)""").findAll(html).forEach { m ->
+                val seasonNum = m.groupValues[1].toIntOrNull() ?: 1
+                val epNum = m.groupValues[2].toIntOrNull()
+                if (epNum != null) {
+                    episodeUrls.add(newEpisode(fixUrl(m.value)) {
+                        this.name = "S${seasonNum}E$epNum"
+                        this.episode = epNum
+                        this.season = seasonNum
+                    })
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error loading detail page: ${e.message}")
-            null
+            newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodeUrls) {
+                posterUrl = poster; plot = description; this.tags = tags; this.year = year; this.score = score
+            }
+        } else {
+            newMovieLoadResponse(title, url, TvType.Movie, url) {
+                posterUrl = poster; plot = description; this.tags = tags; this.year = year; this.score = score
+            }
         }
     }
 
@@ -316,311 +356,725 @@ class IdlixProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        var stage = "input"
-        var mediaCallbacks = 0
-        val started = System.nanoTime()
-        val emitted = hashSetOf<String>()
-        val emit: (ExtractorLink) -> Unit = { link ->
-            if (emitted.add(link.url)) {
-                callback(link)
-                mediaCallbacks++
-                IdlixPlayback.trace("callback.emit", "count=$mediaCallbacks type=${link.type}")
+        ensureMainUrl()
+        if (tryLoadFromApi(data, subtitleCallback, callback)) return true
+        if (tryLoadFromWebView(data, subtitleCallback, callback)) return true
+
+        var found = false
+        val resp = app.get(onMainDomain(data.substringBefore("#")), interceptor = cfKiller)
+        val raw = resp.text
+        val html = raw.replace("\\\"", "\"")
+
+        val sources = listOf(
+            Regex("""sources":\[([^\]]+)\]"""),
+            Regex("""playlist":\[([^\]]+)\]"""),
+            Regex("""playerSources":\[([^\]]+)\]"""),
+        )
+
+        for (pattern in sources) {
+            val match = pattern.find(html) ?: continue
+            val content = match.groupValues[1]
+            Regex("""https?://[^\s"',]+\.(?:m3u8|mp4)[^\s"',]*""").findAll(content).forEach { m ->
+                callback(newExtractorLink("Idlix", "Idlix", m.value) {
+                    this.referer = "$mainUrl/"
+                })
+                found = true
+            }
+            Regex("""playbackUrl":"([^"]+)""").findAll(content).forEach { m ->
+                val quality = Regex("""quality":"([^"]+)""").find(content)?.groupValues?.getOrNull(1) ?: "FHD"
+                callback(newExtractorLink("Idlix", "Idlix - $quality", m.groupValues[1]) {
+                    this.quality = parseQuality(quality)
+                    this.referer = "$mainUrl/"
+                })
+                found = true
             }
         }
-        IdlixPlayback.trace("loadLinks.enter", "build=${IdlixPlayback.BUILD_MARKER} repair=V2_DIAGNOSTICS casting=$isCasting")
+
+        return found
+    }
+
+    private suspend fun tryLoadFromApi(
+        data: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val directEpId = Regex("""#episodeId=([a-zA-Z0-9_-]+)""").find(data)?.groupValues?.getOrNull(1)
+        val directMovieId = Regex("""#movieId=([a-zA-Z0-9_-]+)""").find(data)?.groupValues?.getOrNull(1)
+        val cleanData = data.substringBefore("#")
+
+        val slug: String
+        val contentType: String
+        val extra: Map<String, String>
+
+        val episodeMatch = Regex("/series/([^/]+)/season/(\\d+)/episode/(\\d+)").find(cleanData)
+        if (episodeMatch != null) {
+            slug = episodeMatch.groupValues[1]
+            contentType = "tv_series"
+            extra = mapOf("season" to episodeMatch.groupValues[2], "episode" to episodeMatch.groupValues[3])
+        } else if (cleanData.contains("/series/")) {
+            slug = cleanData.substringAfter("/series/").substringBefore("/").substringBefore("?")
+            contentType = "tv_series"
+            extra = emptyMap()
+        } else {
+            slug = cleanData.substringAfter("/movie/").substringBefore("/").substringBefore("?")
+            contentType = "movie"
+            extra = emptyMap()
+        }
+        if (slug.isBlank()) return false
+
+        val pageUrl = if (contentType == "movie") "$mainUrl/movie/$slug"
+        else if (extra.containsKey("season")) "$mainUrl/series/$slug/season/${extra["season"]}/episode/${extra["episode"]}"
+        else "$mainUrl/series/$slug"
+
         try {
-            var contentType = "movie"
-            var contentId = data
-            var refererUrl = "$mainUrl/"
+            app.get(pageUrl, interceptor = cfKiller)
+        } catch (_: Exception) {}
 
-            if (data.contains("|")) {
-                val parts = data.split("|", limit = 3)
-                val rawContentType = parts.getOrNull(0) ?: "movie"
-                contentType = rawContentType.substringAfterLast("/")
-                contentId = parts.getOrNull(1) ?: data
-                refererUrl = parts.getOrNull(2) ?: "$mainUrl/"
-            } else if (data.startsWith("http")) {
-                refererUrl = data
-                val path = data.toHttpUrlOrNull()?.pathSegments?.filter { it.isNotBlank() }
-                    ?: return IdlixPlayback.reject(stage, "invalid_page_url")
-                if (path.size == 6 && path[0] == "series" && path[2] == "season" && path[4] == "episode") {
-                    val season = path[3].toIntOrNull()?.takeIf { it > 0 } ?: return IdlixPlayback.reject(stage, "invalid_season")
-                    val episode = path[5].toIntOrNull()?.takeIf { it > 0 } ?: return IdlixPlayback.reject(stage, "invalid_episode")
-                    stage = "episode.lookup"
-                    val seasonResponse = app.get("$mainUrl/api/series/${path[1]}/season/$season", timeout = 15, cacheTime = 0)
-                    IdlixPlayback.responseProblem(seasonResponse.code, seasonResponse.headers["Content-Type"],
-                        seasonResponse.text)?.let { IdlixPlayback.failure(stage, it) }
-                    val detail = AppUtils.parseJson<IdlixSeasonApiResponse>(seasonResponse.text).season ?: return IdlixPlayback.reject(stage, "missing_season")
-                    if (detail.seasonNumber != season) return IdlixPlayback.reject(stage, "season_mismatch")
-                    contentId = detail.episodes?.singleOrNull { it.episodeNumber == episode && it.hasVideo == true }?.id ?: return IdlixPlayback.reject(stage, "episode_unavailable")
-                    contentType = "episode"
-                } else if (path.size == 2 && path[0] == "movie") {
-                    stage = "movie.lookup"
-                    val response = app.get("$mainUrl/api/movies/${path[1]}", timeout = 15, cacheTime = 0)
-                    IdlixPlayback.responseProblem(response.code, response.headers["Content-Type"],
-                        response.text)?.let { IdlixPlayback.failure(stage, it) }
-                    contentId = AppUtils.parseJson<IdlixDetailResponse>(response.text).id ?: return IdlixPlayback.reject(stage, "missing_movie_id")
-                } else return IdlixPlayback.reject(stage, "no_exact_episode_or_movie")
+        val contentId: String
+        try {
+            contentId = when {
+                !directEpId.isNullOrBlank() -> directEpId
+                !directMovieId.isNullOrBlank() -> directMovieId
+                contentType == "movie" -> {
+                    val movieResp = app.get("$mainUrl/api/movies/$slug", headers = apiHeaders + mapOf("Referer" to "$pageUrl/"), interceptor = cfKiller)
+                    JSONObject(movieResp.text).optString("id", "")
+                }
+                extra.containsKey("season") -> {
+                    val sNum = extra["season"] ?: "1"
+                    val epNum = extra["episode"]?.toIntOrNull() ?: 1
+                    var matchedId = ""
+                    try {
+                        val seasonResp = app.get("$mainUrl/api/series/$slug/season/$sNum", headers = apiHeaders + mapOf("Referer" to "$pageUrl/"), interceptor = cfKiller)
+                        val seasonJson = JSONObject(seasonResp.text)
+                        val episodes = seasonJson.optJSONObject("season")?.optJSONArray("episodes")
+                            ?: seasonJson.optJSONArray("episodes")
+                        if (episodes != null) {
+                            for (i in 0 until episodes.length()) {
+                                val ep = episodes.optJSONObject(i) ?: continue
+                                if (ep.optInt("episodeNumber", 0) == epNum) {
+                                    matchedId = ep.optString("id", "")
+                                    break
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {}
+
+                    if (matchedId.isBlank()) {
+                        try {
+                            val seriesResp = app.get("$mainUrl/api/series/$slug", headers = apiHeaders + mapOf("Referer" to "$pageUrl/"), interceptor = cfKiller)
+                            val seriesJson = JSONObject(seriesResp.text)
+                            val defEps = seriesJson.optJSONObject("defaultSeason")?.optJSONArray("episodes")
+                            if (defEps != null) {
+                                for (i in 0 until defEps.length()) {
+                                    val ep = defEps.optJSONObject(i) ?: continue
+                                    if (ep.optInt("episodeNumber", 0) == epNum) {
+                                        matchedId = ep.optString("id", "")
+                                        break
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    matchedId
+                }
+                else -> {
+                    val seriesResp = app.get("$mainUrl/api/series/$slug", headers = apiHeaders + mapOf("Referer" to "$pageUrl/"), interceptor = cfKiller)
+                    val seriesJson = JSONObject(seriesResp.text)
+                    seriesJson.optJSONObject("defaultSeason")?.optJSONArray("episodes")?.optJSONObject(0)?.optString("id", "")
+                        ?: seriesJson.optString("id", "")
+                }
             }
-            if (contentType !in setOf("movie", "episode") || !contentId.matches(Regex("[A-Za-z0-9_-]+"))) return IdlixPlayback.reject(stage, "invalid_type_or_id")
-            var page = refererUrl.toHttpUrlOrNull() ?: return IdlixPlayback.reject(stage, "invalid_referer")
-            var base = mainUrl.toHttpUrlOrNull() ?: return IdlixPlayback.reject(stage, "invalid_origin")
-            if (page.scheme != base.scheme || page.host != base.host || page.port != base.port) {
-                // Saved episode/movie data can already use z3 while mainUrl is z2.
-                val candidate = base.newBuilder().host(page.host).build()
-                if (IdlixPlayback.siteRedirect(base, candidate.toString()) == null ||
-                    !page.isHttps || page.port != 443) return IdlixPlayback.reject(stage, "referer_origin_mismatch")
-            }
-            if (page.username.isNotEmpty() || page.password.isNotEmpty()) return IdlixPlayback.reject(stage, "invalid_referer")
-            page = page.newBuilder().scheme(base.scheme).host(base.host).port(base.port).fragment(null).build()
-            refererUrl = page.toString()
-            IdlixPlayback.trace("loadLinks.selected", "type=$contentType id=$contentId")
-            var headers = mapOf(
-                "Referer" to refererUrl,
-                "Origin" to mainUrl,
-                "Accept" to "application/json, text/plain, */*",
-                "User-Agent" to IdlixPlayback.USER_AGENT
+            if (contentId.isBlank()) return false
+        } catch (_: Exception) {
+            return false
+        }
+
+        try {
+            val playInfoType = if (contentType == "tv_series" || extra.containsKey("season") || !directEpId.isNullOrBlank()) "episode" else "movie"
+            val playInfoResp = app.get(
+                "$mainUrl/api/watch/play-info/$playInfoType/$contentId",
+                headers = apiHeaders + mapOf("Referer" to "$pageUrl/"),
+                interceptor = cfKiller
             )
+            val playInfo = JSONObject(playInfoResp.text)
+            val gateToken = playInfo.optString("gateToken", "")
+            if (gateToken.isBlank()) return false
+            // A Turnstile-gated claim always fails here; let the WebView path handle it right away.
+            if (playInfo.has("verification")) return false
 
-            var targetPlayInfoUrl = "$mainUrl/api/watch/play-info/$contentType/$contentId"
-
-            stage = "play_info"
-            var requestStarted = System.nanoTime()
-            IdlixPlayback.trace("play_info.request", "method=GET host=${base.host} attempt=1")
-            var playInfoHttp = app.get(targetPlayInfoUrl, headers = headers, allowRedirects = false, timeout = 15, cacheTime = 0)
-            val sessionCookies = mutableMapOf<String, String>()
-            IdlixPlayback.mergeCookies(sessionCookies, playInfoHttp)
-            IdlixPlayback.trace("play_info.response", "http=${playInfoHttp.code} durationMs=${(System.nanoTime() - requestStarted) / 1_000_000}")
-            // Discover a moved site using GET only. Never replay a claim or send a
-            // session cookie to a redirect target; tokens are acquired afterwards.
-            var redirects = 0
-            while (playInfoHttp.code in setOf(301, 302, 303, 307, 308)) {
-                if (++redirects > 3) IdlixPlayback.failure(stage, "redirect_limit")
-                val current = targetPlayInfoUrl.toHttpUrlOrNull()
-                    ?: return IdlixPlayback.reject(stage, "invalid_endpoint")
-                val location = playInfoHttp.headers["Location"]
-                val next = IdlixPlayback.siteRedirect(current, location)
-                    ?: IdlixPlayback.failure(stage, "unsafe_redirect")
-                // Cookie names alone do not carry Domain/Path attributes. Never
-                // forward this local session map across an origin migration.
-                if (next.host != current.host) sessionCookies.clear()
-                IdlixPlayback.trace("play_info.redirect", "http=${playInfoHttp.code} fromHost=${current.host} toHost=${next.host} hop=$redirects")
-                base = next.newBuilder().encodedPath("/").query(null).build()
-                page = page.newBuilder().scheme(base.scheme).host(base.host).port(base.port).build()
-                refererUrl = page.toString()
-                headers = headers + mapOf("Origin" to base.toString().trimEnd('/'), "Referer" to refererUrl)
-                targetPlayInfoUrl = next.toString()
-                requestStarted = System.nanoTime()
-                IdlixPlayback.trace("play_info.request", "method=GET host=${next.host} attempt=${redirects + 1}")
-                playInfoHttp = app.get(targetPlayInfoUrl, headers = headers, cookies = sessionCookies,
-                    allowRedirects = false, timeout = 15, cacheTime = 0)
-                IdlixPlayback.mergeCookies(sessionCookies, playInfoHttp)
-                IdlixPlayback.trace("play_info.response", "http=${playInfoHttp.code} durationMs=${(System.nanoTime() - requestStarted) / 1_000_000}")
+            val kind = playInfo.optString("kind", "")
+            if (kind == "gate") {
+                val unlockAt = playInfo.optLong("unlockAt", 0L)
+                val serverNow = playInfo.optLong("serverNow", 0L)
+                val waitMs = if (unlockAt > 0 && serverNow > 0) maxOf(0L, unlockAt - serverNow) else 0L
+                if (waitMs in 1L..15500L) {
+                    delay(waitMs + 300L)
+                }
             }
-            val responseType = playInfoHttp.headers["Content-Type"]
-            val problem = IdlixPlayback.responseProblem(playInfoHttp.code, responseType, playInfoHttp.text)
-            IdlixPlayback.trace("play_info.response", "http=${playInfoHttp.code} type=${if (problem == null) "json_object" else problem}")
-            if (problem != null) IdlixPlayback.failure(stage, problem)
-            val playInfoRes = AppUtils.parseJson<PlayInfoResponse>(playInfoHttp.text)
-            // play-info sets the device/session cookie used to bind the gate and claim.
-            // Carry the server-issued values locally, even if the app has no CookieJar.
-            if (playInfoRes.verification != null) {
-                IdlixPlayback.trace("webview.skipped", "reason=interactive_verification_required")
-                IdlixPlayback.failure(stage, "interactive_verification_required")
-            }
-            // A valid existing session can return a claim immediately (kind=pentos).
-            // The served player only enters the countdown/claim flow for kind=gate.
-            if (playInfoRes.kind == "pentos") {
-                Majorplay().resolveClaim(
-                    AppUtils.parseJson<SessionClaimResponse>(playInfoHttp.text), refererUrl,
-                    subtitleCallback, emit, sessionCookies, providerName = name
-                )
-                return mediaCallbacks > 0
-            }
-            if (playInfoRes.kind != null && playInfoRes.kind != "gate") IdlixPlayback.failure(stage, "unsupported_play_info")
-            val gateToken = playInfoRes.gateToken?.takeIf { it.isNotBlank() } ?: IdlixPlayback.failure(stage, "missing_gate")
-            val finalWaitMs = IdlixPlayback.waitMillis(playInfoRes.serverNow, playInfoRes.unlockAt,
-                playInfoRes.preroll?.countdownSec) ?: IdlixPlayback.failure(stage, "wait_outside_budget")
-            stage = "gate.wait"
-            IdlixPlayback.trace(stage, "waitMs=$finalWaitMs")
-            delay(finalWaitMs)
 
-            // 4. Klaim token streaming
-            val jsonMediaType = RequestBodyTypes.JSON.toMediaTypeOrNull()
-            val requestBodyData = mapOf("gateToken" to gateToken).toJson().toRequestBody(jsonMediaType)
+            var claimJson = postClaim(gateToken, pageUrl)
 
-            stage = "claim"
-            val claimHttp = app.post(
-                url = base.resolve("/api/watch/session/claim")!!.toString(),
-                headers = headers,
-                cookies = sessionCookies,
-                requestBody = requestBodyData,
-                allowRedirects = false,
-                timeout = 15,
-                cacheTime = 0
+            var retries = 0
+            while (claimJson.optString("kind") == "pending" && retries < 3) {
+                val remainingMs = claimJson.optLong("remainingMs", 1000L)
+                delay(minOf(maxOf(500L, remainingMs + 200L), 3000L))
+                claimJson = postClaim(gateToken, pageUrl)
+                retries++
+            }
+
+            val rawRedeemUrl = claimJson.optString("redeemUrl", "")
+            val claim = claimJson.optString("claim", "")
+            val initialMaster = claimJson.optString("initialMasterUrl", "")
+
+            var streamUrl: String? = null
+            var subtitles: List<Pair<String, String>> = emptyList()
+
+            if (claim.isNotBlank()) {
+                val fullRedeemUrl = when {
+                    rawRedeemUrl.startsWith("http") -> rawRedeemUrl
+                    rawRedeemUrl.isNotBlank() -> "$mainUrl" + (if (rawRedeemUrl.startsWith("/api")) "" else "/api") + rawRedeemUrl
+                    else -> "$mainUrl/api/watch/session/redeem"
+                }
+
+                val redeemPayload = JSONObject().put("claim", claim).put("mode", "browser").toString()
+
+                try {
+                    val redeemResp = app.post(
+                        fullRedeemUrl,
+                        headers = mapOf(
+                            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+                            "Origin" to mainUrl,
+                            "Referer" to "$mainUrl/",
+                            "Content-Type" to "application/json"
+                        ),
+                        json = JsonAsString(redeemPayload),
+                        interceptor = cfKiller
+                    )
+                    val redeemJson = JSONObject(redeemResp.text)
+                    streamUrl = redeemJson.optString("url", "").ifBlank { null }
+                    val subsArray = redeemJson.optJSONArray("subtitles")
+                    if (subsArray != null) {
+                        subtitles = (0 until subsArray.length()).mapNotNull { i ->
+                            val sub = subsArray.optJSONObject(i) ?: return@mapNotNull null
+                            val lang = sub.optString("label").ifBlank { sub.optString("lang", "") }
+                            val path = sub.optString("path", "")
+                            if (lang.isNotBlank() && path.isNotBlank()) Pair(lang, path) else null
+                        }
+                    }
+                } catch (_: Exception) {}
+
+                if (streamUrl == null && !fullRedeemUrl.contains("majorplay.net")) {
+                    try {
+                        val pentosResp = app.post(
+                            "https://e2e.majorplay.net/api/play",
+                            headers = mapOf(
+                                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+                                "Origin" to mainUrl,
+                                "Referer" to "$mainUrl/",
+                                "Content-Type" to "application/json"
+                            ),
+                            json = JsonAsString(redeemPayload)
+                        )
+                        val pentosJson = JSONObject(pentosResp.text)
+                        streamUrl = pentosJson.optString("url", "").ifBlank { null }
+                        val subsArray = pentosJson.optJSONArray("subtitles")
+                        if (subsArray != null && subtitles.isEmpty()) {
+                            subtitles = (0 until subsArray.length()).mapNotNull { i ->
+                                val sub = subsArray.optJSONObject(i) ?: return@mapNotNull null
+                                val lang = sub.optString("label").ifBlank { sub.optString("lang", "") }
+                                val path = sub.optString("path", "")
+                                if (lang.isNotBlank() && path.isNotBlank()) Pair(lang, path) else null
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+
+                if (streamUrl == null && initialMaster.isNotBlank()) {
+                    streamUrl = initialMaster
+                }
+
+                if (streamUrl != null) {
+                    subtitles.forEach { (lang, path) ->
+                        val subUrl = if (path.startsWith("http")) path else fixUrl(path)
+                        subtitleCallback(newSubtitleFile(lang, subUrl))
+                    }
+                    val maxHeight = claimJson.optInt("maxHeight", 720)
+                    registerSession(streamUrl, claimJson, apiHeaders["User-Agent"], null)
+                    emitStream(streamUrl, maxHeight, apiHeaders["User-Agent"], callback)
+                    return true
+                }
+            }
+
+            if (initialMaster.isNotBlank()) {
+                val maxHeight = claimJson.optInt("maxHeight", 720)
+                registerSession(initialMaster, claimJson, apiHeaders["User-Agent"], null)
+                emitStream(initialMaster, maxHeight, apiHeaders["User-Agent"], callback)
+                return true
+            }
+        } catch (_: Exception) {
+            return false
+        }
+
+        return false
+    }
+
+    /**
+     * Guest playback now needs a Cloudflare Turnstile token on the session claim, which only the
+     * site's own player can obtain. Load the real page in a WebView, start the player, wait out the
+     * preroll, and capture the master playlist it requests. The master is served as
+     * `majorplay.net/v/<zone>/<videoId>/config-<n>.json?t=...&pm=browser` (HLS despite the .json name);
+     * its token must be carried to every variant, init map and segment, which getVideoInterceptor does.
+     *
+     * The WebView must run as a plain browser: with useOkhttp the resolver replays the page's requests
+     * through OkHttp, which drops POST bodies (claim, redeem) and Set-Cookie (the `did` cookie set by
+     * play-info), and a spoofed desktop user agent makes Turnstile fall back to an interactive check
+     * that nobody can click in a hidden WebView.
+     *
+     * The injected script also copies the claim and redeem responses (claim, renewal token, master
+     * URL, subtitles) into a request the resolver answers locally; that gives the subtitles and what
+     * getVideoInterceptor needs to get a new stream token once the first one (1 hour) runs out.
+     * The master request itself stays as a fallback.
+     */
+    private suspend fun tryLoadFromWebView(
+        data: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val pageUrl = onMainDomain(data.substringBefore("#"))
+        var lastStatus = ""
+        val sessionData = AtomicReference<JSONObject?>(null)
+        return try {
+            if (DEBUG_WEBVIEW) withContext(Dispatchers.Main) { WebView.setWebContentsDebuggingEnabled(true) }
+            val resolver = WebViewResolver(
+                interceptUrl = MASTER_URL_REGEX,
+                additionalUrls = listOf(TRACE_URL_REGEX, SESSION_URL_REGEX),
+                userAgent = null,
+                useOkhttp = false,
+                script = PLAYER_AUTOSTART_JS,
+                scriptCallback = { status ->
+                    if (status != lastStatus) {
+                        lastStatus = status
+                        Log.d(TAG, "player state: $status")
+                    }
+                },
+                timeout = 90_000L
             )
-            IdlixPlayback.trace(stage, "http=${claimHttp.code}")
-            IdlixPlayback.responseProblem(claimHttp.code, claimHttp.headers["Content-Type"],
-                claimHttp.text)?.let { IdlixPlayback.failure(stage, it) }
-            val claimParsed = AppUtils.parseJson<SessionClaimResponse>(claimHttp.text)
-            if (claimParsed.verification != null) IdlixPlayback.failure(stage, "interactive_verification_required")
-            if (claimParsed.kind != null && claimParsed.kind != "pentos") IdlixPlayback.failure(stage, "unsupported_claim")
-            if (claimParsed.claim.isNullOrBlank()) return IdlixPlayback.reject(stage, "missing_claim")
-            IdlixPlayback.trace("claim.identity", "videoId=${claimParsed.videoId} durationSec=${claimParsed.durationSec}")
-            stage = "redeem_or_manifest"
-            IdlixPlayback.mergeCookies(sessionCookies, claimHttp)
-            Majorplay().resolveClaim(claimParsed, refererUrl, subtitleCallback, emit,
-                sessionCookies, providerName = name)
-            return mediaCallbacks > 0
-        } catch (e: CancellationException) {
-            IdlixPlayback.trace("loadLinks.cancelled", "stage=$stage callbacks=$mediaCallbacks")
-            throw e
-        } catch (e: ErrorLoadingException) {
-            throw e
-        } catch (e: java.net.SocketTimeoutException) {
-            IdlixPlayback.failure(stage, "network_timeout")
+            Log.d(TAG, "webview start: $pageUrl")
+            val (request, _) = resolver.resolveUsingWebView(
+                url = pageUrl,
+                referer = "$mainUrl/",
+                headers = emptyMap(),
+                method = "GET"
+            ) { req ->
+                if (req.url.encodedPath == SESSION_PATH) {
+                    val json = req.url.queryParameter("d")?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    Log.d(TAG, "webview session: ${json?.keys()?.asSequence()?.toList()}")
+                    if (json != null) sessionData.set(json)
+                    json?.optString("url").isNullOrBlank().not()
+                } else {
+                    Log.d(TAG, "webview request: ${req.method} ${req.url.host}${req.url.encodedPath}")
+                    false
+                }
+            }
+            val session = sessionData.get()
+            val streamUrl = session?.optString("url")?.ifBlank { null } ?: request?.url?.toString()
+            if (streamUrl == null) {
+                Log.d(TAG, "webview gave no stream, last player state: $lastStatus")
+                return false
+            }
+            val userAgent = request?.header("User-Agent") ?: WebViewResolver.webViewUserAgent
+            val cookie = runCatching { CookieManager.getInstance().getCookie(mainUrl) }.getOrNull()
+            registerSession(streamUrl, session, userAgent, cookie)
+            session?.optJSONArray("subtitles")?.let { emitSubtitles(it, userAgent, subtitleCallback) }
+            emitStream(streamUrl, 720, userAgent, callback)
+            true
         } catch (e: Exception) {
-            // Exceptions may contain signed URLs: log the class, never session values.
-            IdlixPlayback.trace("loadLinks.exception", "stage=$stage exception=${e.javaClass.simpleName}")
-            IdlixPlayback.failure(stage, "request_or_contract_failure")
-        } finally {
-            IdlixPlayback.trace("loadLinks.complete", "stage=$stage callbacks=$mediaCallbacks durationMs=${(System.nanoTime() - started) / 1_000_000}")
+            Log.d(TAG, "webview failed: $e")
+            false
         }
     }
 
-    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
-        IdlixPlayback.trace("player.route", "source=${extractorLink.source} provider=$name type=${extractorLink.type}")
-        return IdlixPlayback.interceptor(extractorLink.url)
+    private suspend fun emitSubtitles(
+        subs: JSONArray,
+        userAgent: String?,
+        subtitleCallback: (SubtitleFile) -> Unit
+    ) {
+        val subHeaders = mutableMapOf("Origin" to mainUrl, "Referer" to "$mainUrl/")
+        if (!userAgent.isNullOrBlank()) subHeaders["User-Agent"] = userAgent
+        for (i in 0 until subs.length()) {
+            val sub = subs.optJSONObject(i) ?: continue
+            val label = sub.optString("label").ifBlank { sub.optString("lang") }
+            val path = sub.optString("path")
+            if (label.isBlank() || path.isBlank()) continue
+            subtitleCallback(newSubtitleFile(label, if (path.startsWith("http")) path else fixUrl(path)) {
+                this.headers = subHeaders
+            })
+        }
     }
-}
 
-// ============================================================================
-// DATA CLASSES
-// ============================================================================
+    private suspend fun postClaim(gateToken: String, pageUrl: String): JSONObject {
+        val claimResp = app.post(
+            "$mainUrl/api/watch/session/claim",
+            headers = apiHeaders + mapOf(
+                "Origin" to mainUrl,
+                "Referer" to "$pageUrl/",
+                "Content-Type" to "application/json"
+            ),
+            json = JsonAsString("""{"gateToken":"$gateToken"}"""),
+            interceptor = cfKiller
+        )
+        return JSONObject(claimResp.text)
+    }
 
-data class IdlixPaginatedResponse(
-    @JsonProperty("data") val data: List<ContentData>? = null,
-    @JsonProperty("pagination") val pagination: PaginationData? = null
-)
+    private suspend fun emitStream(
+        streamUrl: String,
+        maxHeight: Int,
+        userAgent: String?,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val linkHeaders = mutableMapOf("Origin" to mainUrl, "Referer" to "$mainUrl/")
+        if (!userAgent.isNullOrBlank()) linkHeaders["User-Agent"] = userAgent
+        val linkName = if (maxHeight > 0) "Idlix ${maxHeight}p" else "Idlix"
+        val linkQuality = when {
+            maxHeight >= 1080 -> Qualities.P1080.value
+            maxHeight >= 720 -> Qualities.P720.value
+            maxHeight >= 480 -> Qualities.P480.value
+            maxHeight >= 360 -> Qualities.P360.value
+            else -> Qualities.Unknown.value
+        }
+        callback(newExtractorLink("Idlix", linkName, streamUrl, type = ExtractorLinkType.M3U8) {
+            this.quality = linkQuality
+            this.referer = "$mainUrl/"
+            this.headers = linkHeaders
+        })
+    }
 
-data class PaginationData(
-    @JsonProperty("page") val page: Int? = null,
-    @JsonProperty("totalPages") val totalPages: Int? = null
-)
+    /**
+     * One playback: the master's token and what is needed to get a new one. The stream token runs
+     * out an hour after redeem, the claim it came from lasts 12 hours, and the site gets a new
+     * master URL by redeeming the same claim again (or, once the claim is gone, renewing it with
+     * the renewal token). Neither needs another Turnstile check.
+     */
+    private class StreamSession(
+        masterUrl: HttpUrl,
+        var claim: String?,
+        var redeemUrl: String?,
+        var renewalToken: String?,
+        var progressToken: String?,
+        val userAgent: String?,
+        val cookie: String?
+    ) {
+        val pathPrefix: String = masterUrl.encodedPath.substringBeforeLast("/") + "/"
+        @Volatile var query: String = masterUrl.encodedQuery.orEmpty()
+        var lastRefreshAt = 0L
 
-data class IdlixHomepageResponse(
-    @JsonProperty("above") val above: List<HomepageSection>? = null,
-    @JsonProperty("below") val below: List<HomepageSection>? = null
-)
+        // Only for testing the refresh: makes the first token look like it runs out early.
+        @Volatile var forcedExpiry: Long =
+            if (FORCE_REFRESH_AFTER_SEC > 0) System.currentTimeMillis() / 1000 + FORCE_REFRESH_AFTER_SEC
+            else Long.MAX_VALUE
 
-data class HomepageSection(
-    @JsonProperty("type") val type: String? = null,
-    @JsonProperty("title") val title: String? = null,
-    @JsonProperty("data") val data: List<HomepageItem>? = null
-)
+        val canRefresh get() = claim != null || renewalToken != null
 
-data class HomepageItem(
-    @JsonProperty("contentType") val contentType: String? = null,
-    @JsonProperty("content") val content: ContentData? = null,
-    @JsonProperty("id") val id: String? = null,
-    @JsonProperty("title") val title: String? = null,
-    @JsonProperty("originalTitle") val originalTitle: String? = null,
-    @JsonProperty("slug") val slug: String? = null,
-    @JsonProperty("posterPath") val posterPath: String? = null,
-    @JsonProperty("quality") val quality: String? = null,
-    @JsonProperty("voteAverage") val voteAverage: String? = null,
-    @JsonProperty("numberOfSeasons") val numberOfSeasons: Int? = null
-) {
-    fun getActualContent(): ContentData {
-        return content ?: ContentData(
-            id = id,
-            title = title ?: originalTitle,
-            slug = slug,
-            posterPath = posterPath,
-            contentType = contentType,
-            quality = quality,
-            voteAverage = voteAverage,
-            numberOfSeasons = numberOfSeasons
+        /** Expiry in epoch seconds, read from `t=c2_3/v/<zone>/<videoId>/.<expiry>-<sig>`. */
+        val expiresAt: Long
+            get() {
+                val t = runCatching { URLDecoder.decode(query, "UTF-8") }.getOrDefault(query)
+                val fromToken = Regex("""/\.(\d{9,11})-""").find(t)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: Long.MAX_VALUE
+                return minOf(fromToken, forcedExpiry)
+            }
+
+        fun covers(url: HttpUrl) = url.encodedPath.startsWith(pathPrefix) && url.queryParameter("t") == null
+
+        fun sign(request: Request, withQuery: String): Request {
+            val url = request.url
+            val builder = url.newBuilder()
+            withQuery.split("&").forEach { pair ->
+                val key = pair.substringBefore("=")
+                if (key.isNotBlank() && url.queryParameter(key) == null) {
+                    builder.addEncodedQueryParameter(key, pair.substringAfter("=", ""))
+                }
+            }
+            return request.newBuilder().url(builder.build()).build()
+        }
+    }
+
+    private val sessions = ConcurrentHashMap<String, StreamSession>()
+
+    private fun registerSession(streamUrl: String, data: JSONObject?, userAgent: String?, cookie: String?) {
+        val master = streamUrl.toHttpUrlOrNull() ?: return
+        sessions[streamUrl] = StreamSession(
+            masterUrl = master,
+            claim = data?.optString("claim")?.ifBlank { null },
+            redeemUrl = data?.optString("redeemUrl")?.ifBlank { null },
+            renewalToken = data?.optString("renewalToken")?.ifBlank { null },
+            progressToken = data?.optString("progressToken")?.ifBlank { null },
+            userAgent = userAgent,
+            cookie = cookie
         )
     }
+
+    /**
+     * The stream token is only on the master playlist URL, and the CDN refuses every other request
+     * without it (401). Variant playlists are listed as paths without a query, and init maps and
+     * segments sit on many unrelated hosts (`g3.<random>.website/v/z3/<videoId>/p/.../cover.jpg`).
+     * The token is scoped to the path (`t=c2_3/v/z3/<videoId>/.<expiry>-<sig>`), so add the
+     * master's query parameters to every request under the master's directory, on any host, and
+     * get a new token when it is about to run out or the CDN refuses it.
+     */
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor? {
+        val session = sessions[extractorLink.url] ?: run {
+            val master = extractorLink.url.toHttpUrlOrNull() ?: return null
+            StreamSession(master, null, null, null, null, null, null)
+        }
+        if (session.query.isBlank()) return null
+        return Interceptor { chain -> interceptStream(chain, session) }
+    }
+
+    private fun interceptStream(chain: Interceptor.Chain, session: StreamSession): Response {
+        val request = chain.request()
+        if (!session.covers(request.url)) return chain.proceed(request)
+        if (session.canRefresh && session.expiresAt - nowSec() < TOKEN_REFRESH_MARGIN_SEC) {
+            refreshStreamToken(session, usedQuery = null)
+        }
+        val used = session.query
+        val response = chain.proceed(session.sign(request, used))
+        if (response.code != 401 && response.code != 403) return response
+        Log.d(TAG, "stream request refused (${response.code}): ${request.url.encodedPath}")
+        if (!session.canRefresh || !refreshStreamToken(session, usedQuery = used)) return response
+        response.close()
+        return chain.proceed(session.sign(request, session.query))
+    }
+
+    /**
+     * Gets a new master URL for [session] and takes its token. Requests run in parallel, so only one
+     * of them refreshes: [usedQuery] is the token a refused request carried (null for a refresh ahead
+     * of expiry); if the session already moved past it, there is nothing to do.
+     */
+    private fun refreshStreamToken(session: StreamSession, usedQuery: String?): Boolean = synchronized(session) {
+        if (usedQuery != null && session.query != usedQuery) return@synchronized true
+        if (usedQuery == null && session.expiresAt - nowSec() >= TOKEN_REFRESH_MARGIN_SEC) return@synchronized true
+        if (nowSec() - session.lastRefreshAt < 15) return@synchronized false
+        session.lastRefreshAt = nowSec()
+        val newUrl = runCatching { runBlocking { redeemStream(session) } }
+            .onFailure { Log.d(TAG, "token refresh failed: $it") }
+            .getOrNull()
+            ?.toHttpUrlOrNull()
+        if (newUrl == null) {
+            Log.d(TAG, "token refresh gave no stream URL")
+            return@synchronized false
+        }
+        val newPrefix = newUrl.encodedPath.substringBeforeLast("/") + "/"
+        if (newPrefix != session.pathPrefix) Log.d(TAG, "token refresh moved the stream to $newPrefix")
+        session.query = newUrl.encodedQuery.orEmpty()
+        session.forcedExpiry = Long.MAX_VALUE
+        Log.d(TAG, "stream token refreshed, expires at ${session.expiresAt}")
+        true
+    }
+
+    private suspend fun redeemStream(session: StreamSession): String? {
+        session.claim?.let { claim -> postRedeem(session, claim)?.let { return it } }
+        // The claim ran out (redeem answers 410): renew it, then redeem the new one.
+        val renewal = session.renewalToken ?: return null
+        val payload = JSONObject().put("renewalToken", renewal)
+        session.progressToken?.let { payload.put("progressToken", it) }
+        val resp = app.post(
+            "$mainUrl/api/watch/session/refresh-claim",
+            headers = sessionHeaders(session, withCookie = true),
+            json = JsonAsString(payload.toString())
+        )
+        val json = runCatching { JSONObject(resp.text) }.getOrNull()
+            ?.takeIf { it.optString("kind") == "pentos" && it.optString("claim").isNotBlank() }
+        if (json == null) {
+            Log.d(TAG, "claim renewal refused (${resp.code})")
+            return null
+        }
+        val claim = json.optString("claim")
+        session.claim = claim
+        json.optString("renewalToken").ifBlank { null }?.let { session.renewalToken = it }
+        json.optString("progressToken").ifBlank { null }?.let { session.progressToken = it }
+        json.optString("redeemUrl").ifBlank { null }?.let { session.redeemUrl = it }
+        return postRedeem(session, claim)
+    }
+
+    private suspend fun postRedeem(session: StreamSession, claim: String): String? {
+        val raw = session.redeemUrl.orEmpty()
+        val external = raw.startsWith("http")
+        val url = when {
+            external -> raw
+            raw.isNotBlank() -> mainUrl + (if (raw.startsWith("/api")) "" else "/api") + raw
+            else -> "$mainUrl/api/watch/session/redeem"
+        }
+        val resp = app.post(
+            url,
+            headers = sessionHeaders(session, withCookie = !external),
+            json = JsonAsString(JSONObject().put("claim", claim).put("mode", "browser").toString())
+        )
+        if (!resp.isSuccessful) {
+            Log.d(TAG, "redeem refused (${resp.code})")
+            return null
+        }
+        return runCatching { JSONObject(resp.text).optString("url") }.getOrNull()?.ifBlank { null }
+    }
+
+    private fun sessionHeaders(session: StreamSession, withCookie: Boolean): Map<String, String> {
+        val headers = mutableMapOf(
+            "Accept" to "application/json",
+            "Content-Type" to "application/json",
+            "Origin" to mainUrl,
+            "Referer" to "$mainUrl/"
+        )
+        session.userAgent?.let { headers["User-Agent"] = it }
+        if (withCookie) session.cookie?.let { headers["Cookie"] = it }
+        return headers
+    }
+
+    private fun nowSec() = System.currentTimeMillis() / 1000
+
+    private fun parseQuality(q: String): Int {
+        return when {
+            q.contains("4K", true) || q.contains("2160", true) -> 4
+            q.contains("1080", true) -> 3
+            q.contains("720", true) -> 2
+            q.contains("480", true) || q.contains("360", true) -> 1
+            else -> 3
+        }
+    }
+
+    // Stored links may still point at an older mirror domain.
+    private fun onMainDomain(url: String) = url.replace(Regex("""^https?://[^/]+"""), mainUrl)
+
+    private fun fixUrl(url: String): String {
+        if (url.startsWith("http")) return url
+        return "$mainUrl$url"
+    }
+
+    companion object {
+        private const val TAG = "Idlix"
+
+        // Stable addresses that redirect (301) to the current mirror domain, tried in this order.
+        private val BACKUP_HOSTS = listOf("idlixian.com", "idlix.com")
+        private const val MAIN_URL_CHECK_MS = 30 * 60 * 1000L
+
+        // Lets the hidden WebView be inspected over adb (chrome://inspect) while testing.
+        private const val DEBUG_WEBVIEW = false
+
+        // Get a new stream token this long before the current one runs out.
+        private const val TOKEN_REFRESH_MARGIN_SEC = 120L
+
+        // For testing the token refresh: the first token is treated as running out this many
+        // seconds after the stream starts (0 = off).
+        private const val FORCE_REFRESH_AFTER_SEC = 0L
+
+        // Request the injected script makes to hand the claim/redeem data to the extension.
+        private const val SESSION_PATH = "/__cs_session.png"
+        private val SESSION_URL_REGEX = Regex("""/__cs_session\.png\?""")
+
+        private val MASTER_URL_REGEX = Regex("""majorplay\.net/v/[^?#]+/config-[^/?#]+\.json|\.m3u8""")
+
+        // Requests logged while the WebView runs, to see how far the player got.
+        private val TRACE_URL_REGEX = Regex("""/api/watch/|majorplay\.net/|challenges\.cloudflare\.com/""")
+
+        // Runs on every request the WebView makes.
+        // - The site's Turnstile widget only renders once its container is wider than 0 (later size
+        //   changes go through ResizeObserver and requestAnimationFrame, which never fire in a page
+        //   that is not shown). Two things keep it at 0 in the resolver's WebView: the WebView has
+        //   no size, and the resolver answers .css requests with an empty body, so the site's asset
+        //   check marks the page `nb-asset-failed`, whose inline rule hides every direct child of
+        //   body with `display: none !important` - including the Turnstile probe, which is portaled
+        //   into body. Give the container a fixed width and override that rule for the probe with a
+        //   more specific selector (1,1,3 against 1,1,2).
+        // - The player module also loads a CSS chunk; its failed load rejects the chunk
+        //   (ChunkLoadError) and the page shows an error instead of the player. Stop the error
+        //   from reaching the chunk loader and fire `load` on the link instead.
+        // - Wraps fetch to copy the claim response (claim, renewal token) and the redeem response
+        //   (master URL, subtitles), and hands them over in a request to SESSION_PATH. The site only
+        //   gets the redeem response after that request has gone out, so it arrives before the
+        //   master request.
+        // - Presses the hero play button, then the preroll skip button once its countdown ends
+        //   ("Lewati dalam 5 dtk" turns into "Lewati Iklan").
+        // - Returns a short state string for the log. When the state changes, it requests a .png
+        //   that the resolver answers locally (no network), only so this script runs again and the
+        //   new state reaches the log.
+        private const val PLAYER_AUTOSTART_JS = """
+            (function () {
+                if (!window.__csIdlixCss) {
+                    window.__csIdlixCss = true;
+                    window.addEventListener('error', function (e) {
+                        var t = e.target;
+                        if (t && t.tagName === 'LINK' && /\/_next\/static\/.+\.css/.test(t.href || '')) {
+                            e.stopImmediatePropagation();
+                            setTimeout(function () { t.dispatchEvent(new Event('load')); }, 0);
+                        }
+                    }, true);
+                }
+                if (!window.__csIdlixFetch && window.fetch) {
+                    window.__csIdlixFetch = true;
+                    var origFetch = window.fetch, session = {};
+                    window.fetch = function (input) {
+                        var url = typeof input === 'string' ? input : (input && input.url) || String(input);
+                        var p = origFetch.apply(this, arguments);
+                        if (!/\/watch\/session\/|majorplay\.net\/api\//.test(url)) return p;
+                        return p.then(function (res) {
+                            return res.clone().json().then(function (j) {
+                                if (j && j.kind === 'pentos' && j.claim) {
+                                    session.claim = j.claim;
+                                    session.redeemUrl = j.redeemUrl;
+                                    session.renewalToken = j.renewalToken;
+                                    session.progressToken = j.progressToken;
+                                } else if (j && j.url && j.mode === 'browser') {
+                                    session.url = j.url;
+                                    session.subtitles = j.subtitles || [];
+                                    new Image().src = location.origin + '/__cs_session.png?d='
+                                        + encodeURIComponent(JSON.stringify(session));
+                                }
+                                return res;
+                            }, function () { return res; });
+                        });
+                    };
+                }
+                var root = document.head || document.documentElement;
+                if (root && !document.getElementById('__csIdlixStyle')) {
+                    var st = document.createElement('style');
+                    st.id = '__csIdlixStyle';
+                    st.textContent = '.turnstile-probe,.turnstile-widget,.turnstile-widget__host'
+                        + '{display:block!important;width:320px!important;min-height:80px!important}'
+                        + 'html body>div.turnstile-probe:not(#__cs_none){display:block!important}';
+                    root.appendChild(st);
+                }
+                function state() {
+                    var s = [];
+                    if (/\bnb-asset-failed\b/.test(document.documentElement.className)) s.push('asset-failed');
+                    if (document.querySelector('button.group.cursor-pointer.z-10')) s.push('play-button');
+                    var w = document.querySelector('.turnstile-widget');
+                    if (w) s.push('turnstile w=' + w.clientWidth + ' rendered=' + (w.dataset.rendered || '-')
+                        + ' size=' + (w.dataset.size || '-'));
+                    if (document.querySelector('.turnstile-probe')) s.push('probe');
+                    if (document.querySelector('.player-status__check')) s.push('turnstile-interactive');
+                    var pill = document.querySelector('.player-pill--status');
+                    if (pill) s.push('status: ' + (pill.innerText || '').trim().slice(0, 80));
+                    if (document.querySelector('video')) s.push('video');
+                    return s.join(', ') || 'waiting';
+                }
+                if (!window.__csIdlixAuto) {
+                    window.__csIdlixAuto = true;
+                    var last = '';
+                    setInterval(function () {
+                        var play = document.querySelector('button.group.cursor-pointer.z-10');
+                        if (play) play.click();
+                        document.querySelectorAll('button').forEach(function (b) {
+                            var t = (b.innerText || '').trim();
+                            if (!b.disabled && /^(skip ad|lewati iklan)/i.test(t)) b.click();
+                        });
+                        var now = state();
+                        if (now !== last) {
+                            last = now;
+                            new Image().src = location.origin + '/__cs_state.png?' + Date.now();
+                        }
+                    }, 1000);
+                }
+                return state();
+            })();
+        """
+    }
 }
-
-data class ContentData(
-    @JsonProperty("id") val id: String? = null,
-    @JsonProperty("title") val title: String? = null,
-    @JsonProperty("originalTitle") val originalTitle: String? = null,
-    @JsonProperty("slug") val slug: String? = null,
-    @JsonProperty("posterPath") val posterPath: String? = null,
-    @JsonProperty("contentType") val contentType: String? = null,
-    @JsonProperty("quality") val quality: String? = null,
-    @JsonProperty("voteAverage") val voteAverage: String? = null,
-    @JsonProperty("numberOfSeasons") val numberOfSeasons: Int? = null
-)
-
-data class IdlixSearchResponse(
-    @JsonProperty("data") val data: List<ContentData>? = null,
-    @JsonProperty("results") val results: List<ContentData>? = null
-)
-
-data class IdlixDetailResponse(
-    @JsonProperty("id") val id: String? = null,
-    @JsonProperty("title") val title: String? = null,
-    @JsonProperty("name") val name: String? = null,
-    @JsonProperty("overview") val overview: String? = null,
-    @JsonProperty("posterPath") val posterPath: String? = null,
-    @JsonProperty("backdropPath") val backdropPath: String? = null,
-    @JsonProperty("voteAverage") val voteAverage: String? = null,
-    @JsonProperty("firstAirDate") val firstAirDate: String? = null,
-    @JsonProperty("releaseDate") val releaseDate: String? = null,
-    @JsonProperty("trailerUrl") val trailerUrl: String? = null,
-    @JsonProperty("numberOfSeasons") val numberOfSeasons: Int? = null,
-    @JsonProperty("genres") val genres: List<Genre>? = null,
-    @JsonProperty("cast") val cast: List<Cast>? = null
-)
-
-data class IdlixSeasonApiResponse(
-    @JsonProperty("season") val season: SeasonDetail? = null
-)
-
-data class SeasonDetail(
-    @JsonProperty("seasonNumber") val seasonNumber: Int? = null,
-    @JsonProperty("episodes") val episodes: List<EpisodeDetail>? = null
-)
-
-data class EpisodeDetail(
-    @JsonProperty("id") val id: String? = null,
-    @JsonProperty("episodeNumber") val episodeNumber: Int? = null,
-    @JsonProperty("name") val name: String? = null,
-    @JsonProperty("overview") val overview: String? = null,
-    @JsonProperty("stillPath") val stillPath: String? = null,
-    @JsonProperty("hasVideo") val hasVideo: Boolean? = null
-)
-
-data class Genre(@JsonProperty("name") val name: String? = null)
-
-data class Cast(
-    @JsonProperty("name") val name: String? = null,
-    @JsonProperty("profilePath") val profilePath: String? = null
-)
-
-data class PlayInfoResponse(
-    @JsonProperty("gateToken") val gateToken: String? = null,
-    @JsonProperty("serverNow") val serverNow: Long? = null,
-    @JsonProperty("unlockAt") val unlockAt: Long? = null,
-    @JsonProperty("preroll") val preroll: PrerollData? = null,
-    @JsonProperty("kind") val kind: String? = null,
-    @JsonProperty("verification") val verification: Map<String, Any?>? = null
-)
-
-data class PrerollData(
-    @JsonProperty("countdownSec") val countdownSec: Long? = null
-)
-
-data class SessionClaimResponse(
-    @JsonProperty("kind") val kind: String? = null,
-    @JsonProperty("verification") val verification: Map<String, Any?>? = null,
-    @JsonProperty("claim") val claim: String? = null,
-    @JsonProperty("redeemUrl") val redeemUrl: String? = null,
-    @JsonProperty("videoId") val videoId: String? = null,
-    @JsonProperty("durationSec") val durationSec: Long? = null
-)
