@@ -1,7 +1,5 @@
 package com.IdlixProvider
 
-package com.indo
-
 import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.WebView
