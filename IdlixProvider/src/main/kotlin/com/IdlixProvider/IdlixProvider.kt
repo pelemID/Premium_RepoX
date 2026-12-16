@@ -102,6 +102,10 @@ class IdlixProvider : MainAPI() {
         val sections = listOfNotNull(
             getApiSection("Movies", page, "api/movies"),
             getApiSection("TV Series", page, "api/series"),
+            getApiSection("Netflix", page, "api/browse?network=netflix"),
+            getApiSection("HBO", page, "api/browse?network=hbo"),
+            getApiSection("Apple TV+", page, "api/browse?network=apple-tv-plus"),
+            getApiSection("Comedy", page, "api/movies?genre=comedy"),
         )
         return newHomePageResponse(sections)
     }
