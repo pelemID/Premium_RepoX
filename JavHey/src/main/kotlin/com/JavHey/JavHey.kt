@@ -58,7 +58,7 @@ class JavHey : MainAPI() {
                 list = home,
                 isHorizontalImages = true
             ),
-            hasNext = !isArrayResponse
+            hasNext = true
         )
     }
 
