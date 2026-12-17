@@ -111,7 +111,11 @@ class IdlixProvider : MainAPI() {
     }
 
     private suspend fun getApiSection(name: String, page: Int, apiPath: String): HomePageList? {
-        val resp = app.get("$mainUrl/$apiPath?page=$page&limit=24", headers = apiHeaders, interceptor = cfKiller)
+        if apiPath.contains("browse") 
+            val resp = app.get("$mainUrl/$apiPath&page=$page&limit=24", headers = apiHeaders, interceptor = cfKiller) 
+        else
+            val resp = app.get("$mainUrl/$apiPath?page=$page&limit=24", headers = apiHeaders, interceptor = cfKiller)
+        
         val text = resp.text
         val data = try { JSONObject(text).optJSONArray("data") } catch (e: Exception) { return null }
         if (data == null) return null
