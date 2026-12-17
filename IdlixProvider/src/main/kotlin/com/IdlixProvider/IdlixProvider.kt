@@ -205,6 +205,22 @@ class IdlixProvider : MainAPI() {
                     val backdrop = if (backdropPath.isNotBlank()) "https://image.tmdb.org/t/p/original$backdropPath" else null
                     val plot = seriesJson.optString("overview", "").ifBlank { null }
                     val year = seriesJson.optString("firstAirDate", "").take(4).toIntOrNull()
+                    val trailer = seriesJson.optString("trailerUrl", "")
+                    
+                    val actors = seriesJson.optJSONArray("cast")?.let { cast ->
+                        (0 until cast.length()).mapNotNull { i ->
+                            val actor = cast.optJSONObject(i) ?: return@mapNotNull null
+                            val actorName = actor.optString("name", "").ifBlank { return@mapNotNull null }
+                            val profilePath = actor.optString("profilePath", "")
+                            Actor(
+                                actorName,
+                                if (profilePath.isNotBlank())
+                                    "https://image.tmdb.org/t/p/w185$profilePath"
+                                else null
+                            )
+                        }
+                    }
+                    
                     val score = Score.from10(seriesJson.opt("voteAverage").let { v ->
                         when (v) {
                             is Number -> v.toDouble()
@@ -282,6 +298,22 @@ class IdlixProvider : MainAPI() {
                     val backdrop = if (backdropPath.isNotBlank()) "https://image.tmdb.org/t/p/original$backdropPath" else null
                     val plot = movieJson.optString("overview", "").ifBlank { null }
                     val year = movieJson.optString("releaseDate", "").take(4).toIntOrNull()
+                    val trailer = movieJson.optString("trailerUrl", "")
+                    
+                    val actors = movieJson.optJSONArray("cast")?.let { cast ->
+                        (0 until cast.length()).mapNotNull { i ->
+                            val actor = cast.optJSONObject(i) ?: return@mapNotNull null
+                            val actorName = actor.optString("name", "").ifBlank { return@mapNotNull null }
+                            val profilePath = actor.optString("profilePath", "")
+                            Actor(
+                                actorName,
+                                if (profilePath.isNotBlank())
+                                    "https://image.tmdb.org/t/p/w185$profilePath"
+                                else null
+                            )
+                        }
+                    }
+                    
                     val score = Score.from10(movieJson.opt("voteAverage").let { v ->
                         when (v) {
                             is Number -> v.toDouble()
