@@ -39,7 +39,7 @@ class JavHey : MainAPI() {
         "$mainUrl/actor/52/nao-jinguji" to "Nao",
         "$mainUrl/actor/169/touka-rinne" to "Touka",
         "$mainUrl/category/9/housewife/page=" to "Housewife",
-        "$mainUrl/category/11/mature-woman/page=" to "Mature Woman"
+        "$mainUrl/category/11/mature-woman/page=" to "Mature Woman",
         "$mainUrl/category/20/big-butt/page=" to "Big Butt",
         "$mainUrl/category/31/decensored/page=" to "Decensored",
         "$mainUrl/category/21/drama/page=" to "Drama",
