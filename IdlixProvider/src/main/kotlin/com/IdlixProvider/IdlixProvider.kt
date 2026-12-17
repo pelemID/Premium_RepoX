@@ -213,12 +213,15 @@ class IdlixProvider : MainAPI() {
                         (0 until cast.length()).mapNotNull { i ->
                             val actor = cast.optJSONObject(i) ?: return@mapNotNull null
                             val actorName = actor.optString("name", "").ifBlank { return@mapNotNull null }
+                            val actorRole = actor.optString("character", "").ifBlank { return@mapNotNull null }
                             val profilePath = actor.optString("profilePath", "")
+                            ActorData(
                             Actor(
                                 actorName,
                                 if (profilePath.isNotBlank())
                                     "https://image.tmdb.org/t/p/w185$profilePath"
                                 else null
+                            ), actorRole
                             )
                         }
                     }
@@ -311,12 +314,15 @@ class IdlixProvider : MainAPI() {
                         (0 until cast.length()).mapNotNull { i ->
                             val actor = cast.optJSONObject(i) ?: return@mapNotNull null
                             val actorName = actor.optString("name", "").ifBlank { return@mapNotNull null }
+                            val actorRole = actor.optString("character", "").ifBlank { return@mapNotNull null }
                             val profilePath = actor.optString("profilePath", "")
+                            ActorData(
                             Actor(
                                 actorName,
                                 if (profilePath.isNotBlank())
                                     "https://image.tmdb.org/t/p/w185$profilePath"
                                 else null
+                            ), actorRole
                             )
                         }
                     }
