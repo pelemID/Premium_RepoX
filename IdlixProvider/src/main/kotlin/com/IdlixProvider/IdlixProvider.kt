@@ -221,7 +221,7 @@ class IdlixProvider : MainAPI() {
                                 if (profilePath.isNotBlank())
                                     "https://image.tmdb.org/t/p/w185$profilePath"
                                 else null
-                            ), actorRole
+                            ), roleString = actorRole
                             )
                         }
                     }
@@ -323,7 +323,7 @@ class IdlixProvider : MainAPI() {
                                 if (profilePath.isNotBlank())
                                     "https://image.tmdb.org/t/p/w185$profilePath"
                                 else null
-                            ), actorRole
+                            ), roleString = actorRole
                             )
                         }
                     }
