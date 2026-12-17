@@ -36,10 +36,13 @@ class JavHey : MainAPI() {
 
     // --- MAIN PAGE (KATEGORI BARU) ---
     override val mainPage = mainPageOf(
+        "$mainUrl/videos/paling-baru" to "Newest",
         "$mainUrl/actor/52/nao-jinguji" to "Nao",
         "$mainUrl/actor/169/touka-rinne" to "Touka",
-        "$mainUrl/actor/110/yu-shinoda" to "Shinoda",
+        "$mainUrl/actor/110/yu-shinoda" to "Shinoda",       
         "$mainUrl/category/11/mature-woman/page=" to "Mature Woman",
+        "$mainUrl/videos/paling-dilihat" to "Top View",
+        "$mainUrl/videos/top-rating" to "Top Rating",
         "$mainUrl/category/31/decensored/page=" to "No Censor",
         "$mainUrl/category/21/drama/page=" to "Drama",
 
