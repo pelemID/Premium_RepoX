@@ -50,7 +50,16 @@ class JavHey : MainAPI() {
         val url = if (page == 1) request.data.replace("/page=", "") else request.data + page
         val document = app.get(url, headers = headers).document
         val home = document.select("div.article_standard_view > article.item").mapNotNull { toSearchResult(it) }
-        return newHomePageResponse(request.name, home, isHorizontalImages=true)
+        // return newHomePageResponse(request.name, home)
+
+        return newHomePageResponse(
+            list = HomePageList(
+                name = request.name,
+                list = home,
+                isHorizontalImages = true
+            ),
+            hasNext = !isArrayResponse
+        )
     }
 
     
