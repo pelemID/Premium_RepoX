@@ -291,7 +291,8 @@ class IdlixProvider : MainAPI() {
                             this.year = year
                             this.score = score
                             addTrailer(trailer)
-                            if (actors != null) addActors(actors)
+                            this.actors = actors
+                            //if (actors != null) addActors(actors)
                         }
                     }
                 }
@@ -351,7 +352,7 @@ class IdlixProvider : MainAPI() {
                         this.year = year
                         this.score = score
                         addTrailer(trailer)
-                        if (actors != null) addActors(actors)
+                        this.actors = actors
                     }
                 }
             } catch (_: Exception) {}
