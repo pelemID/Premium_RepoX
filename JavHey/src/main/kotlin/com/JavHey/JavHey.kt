@@ -36,16 +36,11 @@ class JavHey : MainAPI() {
 
     // --- MAIN PAGE (KATEGORI BARU) ---
     override val mainPage = mainPageOf(
-        "$mainUrl/category/113/acme-orgasm/page=" to "Acme Orgasm",
-        "$mainUrl/category/19/beautiful-girl/page=" to "Beautiful Girl",
-        "$mainUrl/category/80/beauty-treatment/page=" to "Beauty Treatment",
+        "$mainUrl/actor/52/nao-jinguji" to "Nao"
         "$mainUrl/category/20/big-butt/page=" to "Big Butt",
-        "$mainUrl/category/34/big-cock-or-big-cock/page=" to "Big Cock",
         "$mainUrl/category/31/decensored/page=" to "Decensored",
         "$mainUrl/category/21/drama/page=" to "Drama",
         "$mainUrl/category/9/housewife/page=" to "Housewife",
-        "$mainUrl/category/223/ibu-rumah-tangga/page=" to "Ibu Rumah Tangga",
-        "$mainUrl/category/225/karya-tunggal/page=" to "Karya Tunggal",
         "$mainUrl/category/11/mature-woman/page=" to "Mature Woman"
     )
 
