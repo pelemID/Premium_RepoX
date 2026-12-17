@@ -260,16 +260,19 @@ class IdlixProvider : MainAPI() {
                                     val ep = episodesArray.optJSONObject(j) ?: continue
                                     val epNum = ep.optInt("episodeNumber", 0)
                                     val epId = ep.optString("id", "")
+                                    
                                     if (epNum > 0) {
                                         val epName = ep.optString("name").ifBlank { ep.optString("title") }.ifBlank { "S${sNum}E$epNum" }
                                         val stillPath = ep.optString("stillPath", "")
                                         val still = if (stillPath.isNotBlank()) "https://image.tmdb.org/t/p/w500$stillPath" else null
+                                        val description = ep.optString("overview", "").ifBlank { null }
                                         val epUrl = fixUrl("/series/$slug/season/$sNum/episode/$epNum") + (if (epId.isNotBlank()) "#episodeId=$epId" else "")
                                         episodeUrls.add(newEpisode(epUrl) {
                                             this.name = epName
                                             this.episode = epNum
                                             this.season = sNum
                                             this.posterUrl = still
+                                            this.description = description
                                         })
                                     }
                                 }
