@@ -50,9 +50,10 @@ class JavHey : MainAPI() {
         val url = if (page == 1) request.data.replace("/page=", "") else request.data + page
         val document = app.get(url, headers = headers).document
         val home = document.select("div.article_standard_view > article.item").mapNotNull { toSearchResult(it) }
-        return newHomePageResponse(request.name, home)
+        return newHomePageResponse(request.name, home, isHorizontalImages=true)
     }
 
+    
     private fun toSearchResult(element: Element): SearchResponse? {
         val titleElement = element.selectFirst("div.item_content > h3 > a") ?: return null
         val title = titleElement.text().replace("JAV Subtitle Indonesia - ", "").trim()
