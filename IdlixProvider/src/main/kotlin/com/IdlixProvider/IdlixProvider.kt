@@ -11,6 +11,8 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.nicehttp.JsonAsString
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -282,6 +284,8 @@ class IdlixProvider : MainAPI() {
                             this.tags = tags
                             this.year = year
                             this.score = score
+                            addTrailer(trailer)
+                            if (actors != null) addActors(actors)
                         }
                     }
                 }
@@ -337,6 +341,8 @@ class IdlixProvider : MainAPI() {
                         this.tags = tags
                         this.year = year
                         this.score = score
+                        addTrailer(trailer)
+                        if (actors != null) addActors(actors)
                     }
                 }
             } catch (_: Exception) {}
