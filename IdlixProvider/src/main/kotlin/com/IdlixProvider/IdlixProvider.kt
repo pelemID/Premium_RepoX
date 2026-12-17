@@ -129,9 +129,11 @@ class IdlixProvider : MainAPI() {
                     else -> null
                 }
             }
+            val isSeasons = item.optString("numberOfSeasons", "")
             val isSeries = apiPath.contains("series")
-            val href = if (isSeries) "/series/$slug" else "/movie/$slug"
-            if (isSeries)
+            val href = if (isSeries || isSeasons.isNotEmpty()) "/series/$slug" else "/movie/$slug"
+            
+            if (isSeries || isSeasons.isNotEmpty())
                 newTvSeriesSearchResponse(title, fixUrl(href), TvType.TvSeries) {
                     this.posterUrl = poster; this.score = Score.from10(voteAvg)
                 }
