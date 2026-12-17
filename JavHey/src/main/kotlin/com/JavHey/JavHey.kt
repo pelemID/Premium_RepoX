@@ -38,10 +38,9 @@ class JavHey : MainAPI() {
     override val mainPage = mainPageOf(
         "$mainUrl/actor/52/nao-jinguji" to "Nao",
         "$mainUrl/actor/169/touka-rinne" to "Touka",
-        "$mainUrl/category/9/housewife/page=" to "Housewife",
+        "$mainUrl/actor/110/yu-shinoda" to "Shinoda",
         "$mainUrl/category/11/mature-woman/page=" to "Mature Woman",
-        "$mainUrl/category/20/big-butt/page=" to "Big Butt",
-        "$mainUrl/category/31/decensored/page=" to "Decensored",
+        "$mainUrl/category/31/decensored/page=" to "No Censor",
         "$mainUrl/category/21/drama/page=" to "Drama",
 
     )
